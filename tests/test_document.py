@@ -154,3 +154,22 @@ def test_docsource_image_goes_to_vision(monkeypatch):
     ds = DocumentSource(FakeS3({"img": b"\x89PNG..."}), vision=FakeVision("Figma 디자인"))
     text = _run(ds.fetch_and_parse("img"))
     assert "Figma 디자인" in text
+
+
+def test_parse_and_render_run_off_event_loop_on_one_thread():
+    from threading import get_ident
+
+    main = get_ident()
+    workers = []
+
+    def extract(data):
+        workers.append(get_ident())
+        return [""]
+
+    def render(data, i):
+        workers.append(get_ident())
+        return b"image"
+
+    parser = DocumentParser(extract_page_texts=extract, render_page=render)
+    _run(parser.parse(b"pdf"))
+    assert len(workers) == 2 and workers[0] == workers[1] != main

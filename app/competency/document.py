@@ -20,14 +20,18 @@ Vision은 비싸다($0.3/30p) → **텍스트가 충분한 페이지엔 렌더·
 
 from __future__ import annotations
 
+import asyncio
 import io
 import logging
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Protocol
 
 from app.config.settings import settings
 
 logger = logging.getLogger("myith.competency.document")
+# 동기 파싱과 렌더링이 메시지 처리를 막지 않도록 한 스레드에서 직렬 실행한다.
+_DOCUMENT_POOL = ThreadPoolExecutor(max_workers=1, thread_name_prefix="document")
 
 
 @dataclass(frozen=True)
@@ -89,9 +93,11 @@ class DocumentParser:
 
     async def parse(self, data: bytes) -> DocResult:
         try:
-            page_texts = self._extract_page_texts(data)
+            page_texts = await asyncio.get_running_loop().run_in_executor(
+                _DOCUMENT_POOL, self._extract_page_texts, data
+            )
         except Exception as e:  # noqa: BLE001 — 손상 파일 등. 파이프라인 안 죽임(C-3)
-            logger.warning("문서 텍스트 추출 실패 → 빈 결과: %s", e)
+            logger.warning("문서 텍스트 추출 실패 error=%s", type(e).__name__)
             return DocResult(text="", pages=[])
 
         pages: list[DocPage] = []
@@ -105,7 +111,7 @@ class DocumentParser:
         if len(text) >= self._min_chars:  # 1단계: 텍스트 충분 → 렌더·Vision 안 부름(비용)
             return DocPage(text, "text")
 
-        image = self._safe_render(data, i)
+        image = await asyncio.get_running_loop().run_in_executor(_DOCUMENT_POOL, self._safe_render, data, i)
         if image is None:
             return DocPage("", "none")
 
@@ -113,7 +119,7 @@ class DocumentParser:
             try:
                 r = await self._ocr.extract_text(image)
             except Exception as e:  # noqa: BLE001
-                logger.warning("OCR 실패 → 다음 단계: %s", e)
+                logger.warning("OCR 실패 error=%s", type(e).__name__)
                 r = None
             if r and r.confidence >= self._ocr_conf_min and len(r.text.strip()) >= self._min_chars:
                 return DocPage(r.text.strip(), "ocr")
@@ -122,7 +128,7 @@ class DocumentParser:
             try:
                 kw = await self._vision.extract_keywords(image)
             except Exception as e:  # noqa: BLE001
-                logger.warning("Vision 실패 → 폴백: %s", e)
+                logger.warning("Vision 실패 error=%s", type(e).__name__)
                 kw = ""
             if kw and kw.strip():
                 return DocPage(kw.strip(), "vision")
@@ -133,7 +139,7 @@ class DocumentParser:
         try:
             return self._render_page(data, i)
         except Exception as e:  # noqa: BLE001
-            logger.warning("페이지 렌더 실패 → 스킵: %s", e)
+            logger.warning("페이지 렌더 실패 error=%s", type(e).__name__)
             return None
 
 

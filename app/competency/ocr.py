@@ -28,7 +28,7 @@ class GoogleVisionOcr:
 
         resp = self._client.document_text_detection(image=vision.Image(content=image))
         if resp.error.message:
-            logger.warning("Vision OCR 오류: %s", resp.error.message)
+            logger.warning("Vision OCR 오류")
             return None
         annotation = resp.full_text_annotation
         text = annotation.text or ""
@@ -46,5 +46,5 @@ def get_ocr_provider() -> GoogleVisionOcr | None:
 
         return GoogleVisionOcr(vision.ImageAnnotatorClient())
     except Exception as e:  # noqa: BLE001 — 미설치·인증 실패 등. 2단계만 스킵.
-        logger.warning("OCR 클라이언트 생성 실패 → 2단계 스킵: %s", e)
+        logger.warning("OCR 클라이언트 생성 실패 error=%s", type(e).__name__)
         return None
