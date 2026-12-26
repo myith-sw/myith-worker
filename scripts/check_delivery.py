@@ -1,7 +1,9 @@
 """Run the Core wire contract against a disposable, loopback-only RabbitMQ container."""
 
+import argparse
 import asyncio
 import json
+from pathlib import Path
 import subprocess
 import time
 from unittest.mock import patch
@@ -12,7 +14,7 @@ import aio_pika
 from app.consumers import base
 
 
-async def verify(port):
+async def verify(port, core=None):
     # Ignore personal .env values. This process neither reads a DB nor contacts an API.
     with patch.multiple(base.settings, APP_ENV="local", RABBITMQ_HOST="127.0.0.1",
                         RABBITMQ_PORT=port, RABBITMQ_USER=None, RABBITMQ_PASSWORD=None,
@@ -61,11 +63,23 @@ async def verify(port):
                 await send(base._ROADMAP, {"roadmapId": 3}, str(uuid4()))
                 assert await receive(dlq, base._ROADMAP) == {"roadmapId": 3}
                 print("progress=25/60/90/100 fallback=empty enhancement=FAILED invalid=DLQ")
+            if core is not None:
+                # Worker 이벤트 루프가 계속 수신할 수 있도록 Gradle은 별도 스레드에서 기다린다.
+                await asyncio.to_thread(subprocess.run, [
+                    "./gradlew", "--offline", "checkWorkerDelivery", f"-PtestBrokerPort={port}",
+                ], cwd=core, check=True, timeout=120)
         finally:
             await runtime.close()
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--core", type=Path, help="검토한 myith-core 프로젝트 경로 (Gradle 실행)")
+    args = parser.parse_args()
+    if not __debug__:
+        parser.error("검증을 위해 -O 없이 실행하세요.")
+    if args.core is not None and not (args.core / "gradlew").is_file():
+        parser.error("myith-core의 gradlew가 있는 폴더를 지정하세요.")
     container = subprocess.check_output([
         "docker", "run", "--pull=never", "--rm", "--detach", "-p", "127.0.0.1::5672",
         "rabbitmq:3-management-alpine",
@@ -83,7 +97,7 @@ def main():
         address = subprocess.check_output(["docker", "port", container, "5672/tcp"], text=True)
         if not address.startswith("127.0.0.1:"):
             raise RuntimeError("loopback required")
-        asyncio.run(asyncio.wait_for(verify(int(address.split(":")[1])), 45))
+        asyncio.run(asyncio.wait_for(verify(int(address.split(":")[1]), args.core), 165))
     finally:
         subprocess.run(["docker", "stop", "--time", "5", container], check=True,
                        stdout=subprocess.DEVNULL)
