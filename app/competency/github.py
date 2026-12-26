@@ -55,7 +55,8 @@ def parse_repo(url: str) -> tuple[str, str] | None:
         parsed = urlparse(url.strip())
     except ValueError:
         return None
-    if parsed.hostname not in ("github.com", "www.github.com"):
+    if (parsed.scheme not in {"http", "https"} or parsed.username is not None
+            or parsed.hostname not in ("github.com", "www.github.com")):
         return None  # SSRF 방어: github.com만
     m = _REPO_RE.match(parsed.path)
     if not m:
@@ -63,7 +64,8 @@ def parse_repo(url: str) -> tuple[str, str] | None:
     owner, repo = m.group(1), m.group(2)
     if repo.endswith(".git"):
         repo = repo[:-4]
-    if not owner or not repo:
+    if (not re.fullmatch(r"[a-zA-Z0-9-]+", owner)
+            or not re.fullmatch(r"[a-zA-Z0-9_.-]+", repo) or repo in {".", ".."}):
         return None
     return owner, repo
 
@@ -170,14 +172,14 @@ class HttpxGitHubClient:
         """공개 저장소 요약 텍스트. 실패·비공개·404·회로개방 → None(조용히 스킵)."""
         parsed = parse_repo(repo_url)
         if not parsed:
-            logger.info("repoUrl 파싱 실패/비-github → 스킵: %r", repo_url)
+            logger.info("repoUrl 형식 오류로 수집 생략")
             return None
         owner, repo = parsed
         try:
             return await self._breaker.call_async(self._fetch, owner, repo)
         except CircuitOpenError:
-            logger.warning("GitHub 서킷 개방 → 스킵: %s/%s", owner, repo)
+            logger.warning("GitHub 서킷 개방으로 수집 생략")
             return None
         except Exception as e:  # noqa: BLE001 — 타임아웃·5xx·429 등. 파이프라인을 죽이지 않는다(C-3)
-            logger.warning("GitHub 조회 실패 → 스킵 %s/%s: %s", owner, repo, e)
+            logger.warning("GitHub 조회 실패 error=%s", type(e).__name__)
             return None

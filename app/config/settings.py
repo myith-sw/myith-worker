@@ -9,7 +9,7 @@
 
 from functools import lru_cache
 
-from pydantic import field_validator
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # 모델명 기본값 (I-4, 확정 W2 D-2·D-15). compose가 LLM_MODEL을 빈 문자열로 주입할 수
@@ -79,6 +79,9 @@ class Settings(BaseSettings):
     PDF_RENDER_DPI: int = 150  # Vision/OCR용 페이지 렌더 해상도 (G-4, C-6)
     MAX_EXPERIENCES: int = 3  # Core policy.roadmap.max-experiences. 파일 다수 시 Vision 비용 상한
     HTTP_MAX_CONCURRENCY: int = 10
+    # 로드맵 한 건의 외부 근거 수집 한도. 문서는 메모리 사용량 때문에 항상 하나씩 읽는다.
+    EVIDENCE_CONCURRENCY: int = Field(default=2, ge=1, le=6)
+    EVIDENCE_TIMEOUT_SECONDS: float = Field(default=45.0, gt=0, allow_inf_nan=False)
 
     # ── 정책값: 난이도 공식 가중치 (F-5, 임의로 바꾸지 않음) ──
     SCORING_WEIGHT_S: float = 0.45

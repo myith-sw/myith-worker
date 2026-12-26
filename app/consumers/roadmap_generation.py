@@ -9,18 +9,20 @@
 D-5: DB 쓰기가 발행보다 **먼저**여야 Core 정합성 스케줄러 안전망이 동작한다. 발행이 실패해도
 (→ DLQ) user_competency가 있으면 Core가 그것으로 조립한다.
 
-G-2 범위: 서술형만 — narrative{strength,difficulty} + experiences[].content 텍스트.
-repoUrl·fileKey는 읽지 않는다(G-3 GitHub·G-4 PDF는 이후). LLM 실패·근거 0건이면 competencies=[]로
+서술형과 GitHub, 업로드 문서를 요청 순서대로 결합한다. LLM 실패·근거 0건이면 competencies=[]로
 발행한다(D-3: 빈 배열도 발행 → Core가 자가진단만으로 폴백 조립). 이 경로는 예외를 올리지 않는다.
 DB·브로커 인프라 오류만 예외로 올려 DLQ로 보낸다(재처리).
 """
 
 from __future__ import annotations
 
+import asyncio
 import logging
+from collections.abc import Awaitable, Callable
 from typing import Protocol
 
 from app.competency.analyzer import extract_competencies
+from app.competency.github import parse_repo
 from app.config.settings import settings
 from app.llm.provider import LLMProvider
 from app.messaging.envelope import build_envelope
@@ -68,7 +70,7 @@ class DocSource(Protocol):
     async def fetch_and_parse(self, file_key: str) -> str: ...
 
 
-def _gather_content(payload: dict) -> str:
+def _gather_content(payload: dict) -> list[str]:
     """서술형 텍스트만 모은다(G-2). narrative 객체 + experiences[].content."""
     parts: list[str] = []
     narrative = payload.get("narrative")
@@ -77,45 +79,71 @@ def _gather_content(payload: dict) -> str:
             val = str(narrative.get(key) or "").strip()
             if val:
                 parts.append(val)
-    for exp in payload.get("experiences") or []:
+    for exp in (payload.get("experiences") or [])[: settings.MAX_EXPERIENCES]:
         if isinstance(exp, dict):
             content = str(exp.get("content") or "").strip()
             if content:
                 parts.append(content)
-    return "\n".join(parts)
+    return parts
 
 
-async def _gather_all_content(
+async def _collect_sources(
     payload: dict,
     github_client: "GitHubClient | None",
     doc_source: "DocSource | None" = None,
-) -> str:
-    """서술형(G-2) + GitHub 요약(G-3) + 업로드 문서(G-4)를 한 덩어리로. 같은 analyzer에 넣는다.
-
-    experiences[]의 repoUrl·fileKey를 순회(중복 제거)해 각 근거를 붙인다. 실패·비공개·없음은
-    클라이언트가 None/""을 돌려주므로 그냥 빠진다(파이프라인 안 죽음). 이 수집은 진행률
-    25(수집/파싱) 안에 들어간다 — 단계를 늘리지 않는다.
-    """
-    parts = [_gather_content(payload)]
-    seen_repo: set[str] = set()
-    seen_file: set[str] = set()
-    # 최대 N개만 처리(Core policy와 일치). 파일 다수 × Vision 페이지로 비용이 폭발하지 않게 상한.
+) -> list[str]:
+    """완료 순서와 무관하게 서술형, 경험별 GitHub, 문서 순으로 근거를 보존한다."""
+    parts = _gather_content(payload)
+    sources: dict[tuple[str, str], Callable[[str], Awaitable[str | None]]] = {}
+    seen: set[tuple[str, str]] = set()
     for exp in (payload.get("experiences") or [])[: settings.MAX_EXPERIENCES]:
         if not isinstance(exp, dict):
             continue
         url = exp.get("repoUrl")
-        if github_client is not None and isinstance(url, str) and url and url not in seen_repo:
-            seen_repo.add(url)
-            text = await github_client.fetch_repo_evidence(url)
-            if text:
-                parts.append(text)
+        if github_client is not None and (parsed := parse_repo(url)):
+            identity = (parsed[0].lower(), parsed[1].lower())
+            if identity not in seen:
+                seen.add(identity)
+                sources["github", url.strip()] = github_client.fetch_repo_evidence
         file_key = exp.get("fileKey")
-        if doc_source is not None and isinstance(file_key, str) and file_key and file_key not in seen_file:
-            seen_file.add(file_key)
-            text = await doc_source.fetch_and_parse(file_key)
-            if text:
-                parts.append(text)
-    return "\n".join(p for p in parts if p)
+        if doc_source is not None and isinstance(file_key, str) and file_key.strip():
+            sources["document", file_key] = doc_source.fetch_and_parse
+    if sources:
+        slots = asyncio.Semaphore(settings.EVIDENCE_CONCURRENCY)
+        documents = asyncio.Lock()
+
+        async def read(kind, key):
+            async with slots:
+                try:
+                    return await sources[kind, key](key)
+                except Exception as exc:
+                    # 원문, 파일 키, 비공개 주소 등이 예외 본문에 포함될 수 있다.
+                    logger.warning("근거 수집 실패 kind=%s error=%s", kind, type(exc).__name__)
+                    return None
+
+        async def fetch(kind, key):
+            if kind == "document":
+                async with documents:
+                    return await read(kind, key)
+            return await read(kind, key)
+
+        # 공통 기한이 지나면 대기 중인 작업도 회수한다. 상위 작업 취소는 그대로 전파한다.
+        tasks = [asyncio.create_task(fetch(*source)) for source in sources]
+        try:
+            done, pending = await asyncio.wait(tasks, timeout=settings.EVIDENCE_TIMEOUT_SECONDS)
+            if pending:
+                logger.warning("근거 수집 기한 종료 completed=%d pending=%d", len(done), len(pending))
+            for task in tasks:
+                if task in done:
+                    text = task.result()
+                    if isinstance(text, str) and text.strip():
+                        parts.append(text)
+        finally:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+    return [part for part in parts if part]
 
 
 async def _publish_progress(publisher, roadmap_id, step: str, trace_id) -> None:
@@ -147,9 +175,11 @@ async def handle_roadmap_generation(
 
     await _publish_progress(publisher, roadmap_id, "parse", trace_id)
 
-    content = await _gather_all_content(payload, github_client, doc_source)  # 서술형+GitHub+문서
     skills = await repo.load_skills(job_code, profile_version)  # 닫힌 후보 집합(가드 1)
-    competencies = await extract_competencies(content, skills, provider)  # 실패 시 [] (가드 5)
+    competencies = []
+    if skills and provider is not None:
+        sources = await _collect_sources(payload, github_client, doc_source)
+        competencies = await extract_competencies(sources, skills, provider)
 
     await _publish_progress(publisher, roadmap_id, "evidence", trace_id)
 
@@ -159,9 +189,12 @@ async def handle_roadmap_generation(
     # H-1 층2: 근거 스킬의 guidance를 narrative로 다듬어 user_quest_guidance에 저장.
     # user_competency 쓰기 직후 · CompetencyExtracted 발행 전(D-5). narrative 없으면 빈 리스트
     # → Core가 층1 수행. LLM 실패는 층1 문구로 폴백(C-3).
-    templates = await repo.load_guidance_templates(job_code, profile_version)
+    narrative = _narrative_text(payload)
+    templates = {}
+    if competencies and narrative and settings.LLM_PERSONALIZE_ENABLED:
+        templates = await repo.load_guidance_templates(job_code, profile_version)
     items = select_guidance(competencies, templates)
-    guidance_rows = await personalize_guidance(items, _narrative_text(payload), provider)
+    guidance_rows = await personalize_guidance(items, narrative, provider)
     await repo.write_guidance(roadmap_id, guidance_rows)
 
     await _publish_progress(publisher, roadmap_id, "merge", trace_id)

@@ -167,3 +167,13 @@ def test_default_client_uses_bearer_with_token():
         assert c.headers["Authorization"] == "Bearer ght_x"
     finally:
         _run(c.aclose())
+
+
+@pytest.mark.parametrize("url", [
+    "https://user@github.com/o/r",
+    "https://github.com/o/..",
+    "https://github.com/o/%2F",
+    "file://github.com/o/r",
+])
+def test_parse_repo_rejects_userinfo_or_non_repository_path(url):
+    assert parse_repo(url) is None

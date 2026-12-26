@@ -5,7 +5,7 @@ import asyncio
 from app.consumers.roadmap_generation import (
     COMPETENCY_EXTRACTED,
     ROADMAP_PROGRESS,
-    _gather_all_content,
+    _collect_sources,
     _gather_content,
     handle_roadmap_generation,
 )
@@ -155,7 +155,7 @@ class FakeGitHub:
         return self._mapping.get(repo_url)
 
 
-def test_gather_all_content_appends_repo_and_dedups():
+def test_collect_sources_appends_repo_and_dedups():
     payload = {
         "narrative": {"strength": "서술 강점", "difficulty": ""},
         "experiences": [
@@ -165,23 +165,23 @@ def test_gather_all_content_appends_repo_and_dedups():
         ],
     }
     gh = FakeGitHub({"https://github.com/o/r1": "[GitHub o/r1] React 구현", "https://github.com/o/r2": None})
-    content = _run(_gather_all_content(payload, gh))
+    content = _run(_collect_sources(payload, gh))
     assert "서술 강점" in content and "직접 만든 것" in content
     assert "[GitHub o/r1] React 구현" in content
     assert gh.calls == ["https://github.com/o/r1", "https://github.com/o/r2"]  # r1 dedup
 
 
-def test_gather_all_content_none_client_is_narrative_only():
-    content = _run(_gather_all_content(PAYLOAD, None))
+def test_collect_sources_none_client_is_narrative_only():
+    content = _run(_collect_sources(PAYLOAD, None))
     assert "http://x" not in content  # repoUrl 무시(클라이언트 없음)
     assert "React로 대시보드를 구현" in content
 
 
-def test_gather_all_content_non_string_repourl_skips_without_crash():
+def test_collect_sources_non_string_repourl_skips_without_crash():
     # 계약 위반(repoUrl이 리스트) → unhashable로 죽지 않고 스킵(C-3)
     payload = {"narrative": {"strength": "강점"}, "experiences": [{"repoUrl": ["x"]}, {"repoUrl": None}]}
     gh = FakeGitHub({})
-    content = _run(_gather_all_content(payload, gh))
+    content = _run(_collect_sources(payload, gh))
     assert "강점" in content and gh.calls == []  # 비문자열은 fetch도 안 부름
 
 
@@ -198,14 +198,14 @@ class FakeDoc:
         return self._mapping.get(file_key, "")
 
 
-def test_gather_all_content_appends_document_and_dedups():
+def test_collect_sources_appends_document_and_dedups():
     payload = {
         "narrative": {"strength": "강점"},
         "experiences": [{"fileKey": "f1"}, {"fileKey": "f1"}, {"fileKey": "f2"}],
     }
     ds = FakeDoc({"f1": "[업로드 문서] PDF 근거", "f2": ""})
-    content = _run(_gather_all_content(payload, None, ds))
-    assert "PDF 근거" in content and ds.calls == ["f1", "f2"]  # f1 dedup, f2 빈 결과→빠짐
+    content = _run(_collect_sources(payload, None, ds))
+    assert "[업로드 문서] PDF 근거" in content and ds.calls == ["f1", "f2"]  # f1 dedup, f2 빈 결과→빠짐
 
 
 # ── H-1: 층2 guidance 쓰기가 competency 쓰기 뒤·발행 전(D-5) ──────────────
@@ -222,12 +222,128 @@ def test_guidance_write_between_competency_and_publish():
     assert comp_i < guid_i < pub_i  # user_competency → user_quest_guidance → 발행
 
 
-def test_gather_all_content_caps_experiences(monkeypatch):
+def test_collect_sources_caps_experiences(monkeypatch):
     # 🔴 파일 다수 → Vision 비용 폭발 방지. MAX_EXPERIENCES개만 처리(리뷰 medium 수정)
     from app.config.settings import settings
 
     monkeypatch.setattr(settings, "MAX_EXPERIENCES", 2)
     payload = {"experiences": [{"fileKey": f"f{i}"} for i in range(10)]}
     ds = FakeDoc({f"f{i}": f"doc{i}" for i in range(10)})
-    _run(_gather_all_content(payload, None, ds))
+    _run(_collect_sources(payload, None, ds))
     assert ds.calls == ["f0", "f1"]  # 처음 2개만
+
+
+def test_collect_parallel_in_input_order_with_one_document(monkeypatch):
+    from app.config.settings import settings
+
+    monkeypatch.setattr(settings, "EVIDENCE_CONCURRENCY", 2)
+
+    async def scenario():
+        first_document = asyncio.Event()
+        active = documents = peak = peak_documents = 0
+        calls = []
+
+        class Sources:
+            async def fetch_repo_evidence(self, url):
+                nonlocal active, peak
+                calls.append(url)
+                active += 1
+                peak = max(active, peak)
+                await first_document.wait()
+                active -= 1
+                return "저장소"
+
+            async def fetch_and_parse(self, key):
+                nonlocal active, documents, peak, peak_documents
+                active += 1
+                documents += 1
+                peak = max(peak, active)
+                peak_documents = max(peak_documents, documents)
+                await asyncio.sleep(0)
+                first_document.set()
+                active -= 1
+                documents -= 1
+                return key
+
+        payload = {"experiences": [
+            {"repoUrl": "https://github.com/Org/App", "fileKey": "문서1"},
+            {"repoUrl": "https://github.com/org/app.git", "fileKey": "문서2"},
+            {"repoUrl": "https://github.com/org/app/tree/main", "fileKey": "문서1"},
+        ]}
+        parts = await asyncio.wait_for(_collect_sources(payload, Sources(), Sources()), 2)
+        assert parts == ["저장소", "문서1", "문서2"]
+        assert calls == ["https://github.com/Org/App"]
+        assert peak == 2 and peak_documents == 1
+
+    _run(scenario())
+
+
+def test_timeout_keeps_fast_sources_and_cleans_up(monkeypatch, caplog):
+    from app.config.settings import settings
+
+    monkeypatch.setattr(settings, "EVIDENCE_TIMEOUT_SECONDS", 0.05)
+    closed = []
+
+    class Doc:
+        async def fetch_and_parse(self, key):
+            if key == "broken":
+                raise ValueError("private-file-name")
+            try:
+                await asyncio.Event().wait()
+            finally:
+                closed.append(key)
+
+    url = "https://github.com/o/r"
+    payload = {"experiences": [
+        {"content": "서술형", "fileKey": "broken"},
+        {"repoUrl": url, "fileKey": "slow"},
+        {"fileKey": "queued"},
+    ]}
+    assert _run(_collect_sources(payload, FakeGitHub({url: "코드"}), Doc())) == ["서술형", "코드"]
+    assert closed == ["slow"]
+    assert "private-file-name" not in caplog.text
+
+
+def test_parent_cancellation_does_not_publish_or_write():
+    import pytest
+
+    async def scenario():
+        started = asyncio.Event()
+        closed = asyncio.Event()
+        log = []
+
+        class Doc:
+            async def fetch_and_parse(self, key):
+                started.set()
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    closed.set()
+
+        task = asyncio.create_task(handle_roadmap_generation(
+            PAYLOAD, FakeProvider(GOOD_RESP), FakePublisher(log), FakeRepo(SKILLS, log), doc_source=Doc()
+        ))
+        await asyncio.wait_for(started.wait(), 2)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert closed.is_set()
+        assert log == [("publish", ROADMAP_PROGRESS)]
+
+    _run(scenario())
+
+
+def test_fallback_skips_github_document_and_template_lookup():
+    class Repo(FakeRepo):
+        async def load_guidance_templates(self, job_code, version):
+            raise AssertionError("결과 없이는 템플릿 조회 불필요")
+
+    for skills, provider in ((SKILLS, None), ([], FakeProvider(GOOD_RESP))):
+        gh, ds, pub = FakeGitHub({}), FakeDoc({}), FakePublisher([])
+        payload = {**PAYLOAD, "experiences": [{"fileKey": "k", "repoUrl": "https://github.com/o/r"}]}
+        result = _run(handle_roadmap_generation(
+            payload, provider, pub, Repo(skills, []), github_client=gh, doc_source=ds
+        ))
+        assert gh.calls == ds.calls == []
+        assert _progress(pub) == [25, 60, 90, 100]
+        assert result["payload"]["competencies"] == []
