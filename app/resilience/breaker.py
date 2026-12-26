@@ -31,6 +31,8 @@ class AsyncCircuitBreaker:
         self._clock = clock
         self._failures = 0
         self._opened_at: float | None = None
+        self._probe = False
+        self._generation = 0
 
     @property
     def current_state(self) -> str:
@@ -42,18 +44,31 @@ class AsyncCircuitBreaker:
         return "open"
 
     async def call_async(self, func: Callable[..., Awaitable], *args, **kwargs):
-        if self.current_state == "open":
+        state = self.current_state
+        if state == "open" or self._probe:
             raise CircuitOpenError(self.name)
+        # 같은 이벤트 루프에서 await 전에 반개방 탐색권을 하나만 발급한다.
+        probe = state == "half-open"
+        if probe:
+            self._probe = True
+        generation = self._generation
         try:
             result = await func(*args, **kwargs)
         except Exception:  # noqa: BLE001 — CancelledError(BaseException)는 세지 않는다
             # 취소(종료·재연결)는 장애가 아니다 → 카운트 오염 방지. 그대로 전파.
-            self._failures += 1
-            if self._failures >= self._fail_max:
-                self._opened_at = self._clock()  # (재)개방, 타이머 재장전
+            if generation == self._generation:
+                self._failures += 1
+                if self._failures >= self._fail_max:
+                    self._opened_at = self._clock()
+                    self._generation += 1
             raise
-        self._failures = 0  # 성공 → 회로 닫힘
-        self._opened_at = None
+        finally:
+            if probe:
+                self._probe = False
+        # 장애 발생 전 시작된 느린 성공이 새로 열린 회로를 닫지 않게 한다.
+        if generation == self._generation:
+            self._failures = 0
+            self._opened_at = None
         return result
 
 

@@ -111,3 +111,40 @@ def test_build_client_no_api_key_disables(monkeypatch):
     _set(monkeypatch, LLM_PROVIDER="anthropic", LLM_API_KEY=None, GCP_PROJECT_ID=None)
     assert _build_client() is None
     assert _image_media_type(b"unknown") == "image/png"  # 기본
+
+
+def test_stale_success_cannot_close_open_breaker_and_only_one_probe_runs():
+    async def scenario():
+        now = 0
+        breaker = AsyncCircuitBreaker(fail_max=1, reset_timeout=2, name="api", clock=lambda: now)
+        gate = asyncio.Event()
+
+        async def slow():
+            await gate.wait()
+            return 1
+
+        async def fail():
+            raise TimeoutError
+
+        stale = asyncio.create_task(breaker.call_async(slow))
+        await asyncio.sleep(0)
+        with pytest.raises(TimeoutError):
+            await breaker.call_async(fail)
+        gate.set()
+        assert await stale == 1
+        assert breaker.current_state == "open"
+
+        now = 3
+        gate.clear()
+        probe = asyncio.create_task(breaker.call_async(slow))
+        await asyncio.sleep(0)
+        with pytest.raises(CircuitOpenError):
+            await breaker.call_async(fail)
+        probe.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await probe
+        gate.set()
+        assert await breaker.call_async(slow) == 1
+        assert breaker.current_state == "closed"
+
+    _run(scenario())

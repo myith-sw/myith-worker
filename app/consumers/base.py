@@ -21,6 +21,7 @@ LLM 실패에도 FAILED를 발행하고 정상 반환한다) 선점을 **삭제*
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import uuid as _uuid
@@ -72,7 +73,7 @@ async def _claim_event(session_factory, event_id: str) -> bool:
     try:
         eid = _uuid.UUID(str(event_id))
     except ValueError:
-        logger.warning("eventId가 UUID 아님 → 멱등 생략, 처리 진행: %s", event_id)
+        logger.warning("eventId가 UUID 아님 → 멱등 생략, 처리 진행")
         return True
     async with session_factory() as session:
         session.add(WorkerProcessedEvent(event_id=eid))
@@ -103,10 +104,10 @@ async def _release_event(session_factory, event_id: str) -> None:
         logger.warning("선점 해제 실패(재처리 시 중복으로 스킵될 수 있음): %s", event_id)
 
 
-async def _safe_reject(message: aio_pika.abc.AbstractIncomingMessage) -> None:
-    """reject(requeue=False)로 DLQ 전송. 채널이 이미 닫혔으면 삼킨다."""
+async def _safe_reject(message: aio_pika.abc.AbstractIncomingMessage, *, requeue=False) -> None:
+    """기본은 DLQ 전송, 작업 취소 시에는 재전달을 요청한다."""
     try:
-        await message.reject(requeue=False)
+        await message.reject(requeue=requeue)
     except Exception:  # noqa: BLE001
         logger.warning("reject 실패(채널 상태 확인)")
 
@@ -150,12 +151,19 @@ def _make_handler(
             await _dispatch(
                 event_type, payload, provider, publisher, repo, github_client, doc_source, trace_id
             )
-            await message.ack()
-        except Exception:  # noqa: BLE001 — 어떤 처리 실패든 원본 보존 위해 DLQ로
+        except asyncio.CancelledError:
+            # 종료 중 취소된 메시지가 재전달될 때 미완료 작업을 중복으로 오인하지 않는다.
+            await _release_event(session_factory, event_id)
+            await _safe_reject(message, requeue=True)
+            raise
+        except Exception as exc:
             # 보상: 선점 해제 → DLQ 재처리 시 재시도 가능(H-2 FAILED-always 보존).
-            logger.exception("메시지 처리 실패 → 선점 해제 후 DLQ")
+            logger.error("메시지 처리 실패 → 선점 해제 후 DLQ error=%s", type(exc).__name__)
             await _release_event(session_factory, event_id)
             await _safe_reject(message)
+        else:
+            # 결과 발행 후 ACK만 실패했다면 완료 기록은 유지한다. 재전달되어도 재생성하지 않는다.
+            await message.ack()
 
     return on_message
 
