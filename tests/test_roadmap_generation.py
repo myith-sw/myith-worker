@@ -10,13 +10,17 @@ from app.consumers.roadmap_generation import (
     handle_roadmap_generation,
 )
 
+def upload(name):
+    return f"uploads/7/01234567-89ab-4def-8123-0123456789ab/{name}.pdf"
+
+
 PAYLOAD = {
     "roadmapId": 42,
     "userId": 7,
     "jobCode": "backend",
     "profileVersion": 1,
     "narrative": {"strength": "React로 대시보드를 구현", "difficulty": "배포가 어려웠다"},
-    "experiences": [{"content": "Docker로 배포까지 진행했다", "repoUrl": "http://x", "fileKey": "k"}],
+    "experiences": [{"content": "Docker로 배포까지 진행했다", "repoUrl": "http://x", "fileKey": upload("k")}],
 }
 SKILLS = [{"skillCode": "react", "skillName": "React"}, {"skillCode": "docker", "skillName": "Docker"}]
 GOOD_RESP = {
@@ -200,12 +204,28 @@ class FakeDoc:
 
 def test_collect_sources_appends_document_and_dedups():
     payload = {
+        "userId": 7,
         "narrative": {"strength": "강점"},
-        "experiences": [{"fileKey": "f1"}, {"fileKey": "f1"}, {"fileKey": "f2"}],
+        "experiences": [{"fileKey": upload(x)} for x in ("f1", "f1", "f2")],
     }
-    ds = FakeDoc({"f1": "[업로드 문서] PDF 근거", "f2": ""})
+    ds = FakeDoc({upload("f1"): "[업로드 문서] PDF 근거", upload("f2"): ""})
     content = _run(_collect_sources(payload, None, ds))
-    assert "[업로드 문서] PDF 근거" in content and ds.calls == ["f1", "f2"]  # f1 dedup, f2 빈 결과→빠짐
+    assert "[업로드 문서] PDF 근거" in content and ds.calls == [upload("f1"), upload("f2")]
+
+
+def test_only_owner_document_is_requested_and_text_survives():
+    name = upload("소개서 (1)")
+    for key in (name.replace("/7/", "/8/"), name.replace("/7/", "/"), name.replace(".pdf", ".zip"),
+                upload("a/b"), upload("a..b"), upload("a%b"), upload("a" * 147),
+                name.replace("-4def", "-3def"), name + " ", upload(" 문서")):
+        ds = FakeDoc({key: "제외"})
+        payload = {"userId": 7, "experiences": [{"content": "설명", "fileKey": key}]}
+        assert _run(_collect_sources(payload, None, ds)) == ["설명"]
+        assert not ds.calls
+    for extension in ("PNG", "jpeg", "pdf", "JPG"):
+        key = name[:-3] + extension
+        ds = FakeDoc({key: "문서"})
+        assert _run(_collect_sources({"userId": 7, "experiences": [{"fileKey": key}]}, None, ds)) == ["문서"]
 
 
 # ── H-1: 층2 guidance 쓰기가 competency 쓰기 뒤·발행 전(D-5) ──────────────
@@ -227,10 +247,10 @@ def test_collect_sources_caps_experiences(monkeypatch):
     from app.config.settings import settings
 
     monkeypatch.setattr(settings, "MAX_EXPERIENCES", 2)
-    payload = {"experiences": [{"fileKey": f"f{i}"} for i in range(10)]}
-    ds = FakeDoc({f"f{i}": f"doc{i}" for i in range(10)})
+    payload = {"userId": 7, "experiences": [{"fileKey": upload(f"f{i}")} for i in range(10)]}
+    ds = FakeDoc({upload(f"f{i}"): f"doc{i}" for i in range(10)})
     _run(_collect_sources(payload, None, ds))
-    assert ds.calls == ["f0", "f1"]  # 처음 2개만
+    assert ds.calls == [upload("f0"), upload("f1")]
 
 
 def test_collect_parallel_in_input_order_with_one_document(monkeypatch):
@@ -265,13 +285,13 @@ def test_collect_parallel_in_input_order_with_one_document(monkeypatch):
                 documents -= 1
                 return key
 
-        payload = {"experiences": [
-            {"repoUrl": "https://github.com/Org/App", "fileKey": "문서1"},
-            {"repoUrl": "https://github.com/org/app.git", "fileKey": "문서2"},
-            {"repoUrl": "https://github.com/org/app/tree/main", "fileKey": "문서1"},
+        payload = {"userId": 7, "experiences": [
+            {"repoUrl": "https://github.com/Org/App", "fileKey": upload("문서1")},
+            {"repoUrl": "https://github.com/org/app.git", "fileKey": upload("문서2")},
+            {"repoUrl": "https://github.com/org/app/tree/main", "fileKey": upload("문서1")},
         ]}
         parts = await asyncio.wait_for(_collect_sources(payload, Sources(), Sources()), 2)
-        assert parts == ["저장소", "문서1", "문서2"]
+        assert parts == ["저장소", upload("문서1"), upload("문서2")]
         assert calls == ["https://github.com/Org/App"]
         assert peak == 2 and peak_documents == 1
 
@@ -286,7 +306,7 @@ def test_timeout_keeps_fast_sources_and_cleans_up(monkeypatch, caplog):
 
     class Doc:
         async def fetch_and_parse(self, key):
-            if key == "broken":
+            if key == upload("broken"):
                 raise ValueError("private-file-name")
             try:
                 await asyncio.Event().wait()
@@ -294,13 +314,13 @@ def test_timeout_keeps_fast_sources_and_cleans_up(monkeypatch, caplog):
                 closed.append(key)
 
     url = "https://github.com/o/r"
-    payload = {"experiences": [
-        {"content": "서술형", "fileKey": "broken"},
-        {"repoUrl": url, "fileKey": "slow"},
-        {"fileKey": "queued"},
+    payload = {"userId": 7, "experiences": [
+        {"content": "서술형", "fileKey": upload("broken")},
+        {"repoUrl": url, "fileKey": upload("slow")},
+        {"fileKey": upload("queued")},
     ]}
     assert _run(_collect_sources(payload, FakeGitHub({url: "코드"}), Doc())) == ["서술형", "코드"]
-    assert closed == ["slow"]
+    assert closed == [upload("slow")]
     assert "private-file-name" not in caplog.text
 
 
@@ -310,7 +330,7 @@ def test_cancelled_document_keeps_other_sources_and_publishes_once():
             raise asyncio.CancelledError
 
     url = "https://github.com/o/r"
-    payload = {"experiences": [{"repoUrl": url, "fileKey": "k"}], "roadmapId": 42, "userId": 7}
+    payload = {"experiences": [{"repoUrl": url, "fileKey": upload("k")}], "roadmapId": 42, "userId": 7}
     pub = FakePublisher([])
     _run(handle_roadmap_generation(
         payload, FakeProvider(GOOD_RESP), pub, FakeRepo(SKILLS, []),
@@ -356,7 +376,7 @@ def test_fallback_skips_github_document_and_template_lookup():
 
     for skills, provider in ((SKILLS, None), ([], FakeProvider(GOOD_RESP))):
         gh, ds, pub = FakeGitHub({}), FakeDoc({}), FakePublisher([])
-        payload = {**PAYLOAD, "experiences": [{"fileKey": "k", "repoUrl": "https://github.com/o/r"}]}
+        payload = {**PAYLOAD, "experiences": [{"fileKey": upload("k"), "repoUrl": "https://github.com/o/r"}]}
         result = _run(handle_roadmap_generation(
             payload, provider, pub, Repo(skills, []), github_client=gh, doc_source=ds
         ))

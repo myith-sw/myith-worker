@@ -144,16 +144,36 @@ def test_docsource_pdf_extracts_text(monkeypatch):
     import app.competency.document as doc
 
     monkeypatch.setattr(doc, "pdf_page_texts", lambda _data: ["React로 대시보드를 구현했다. " * 4])
-    ds = DocumentSource(FakeS3({"k": b"%PDF-1.4 dummy"}))
-    text = _run(ds.fetch_and_parse("k"))
+    ds = DocumentSource(FakeS3({"k.pdf": b"%PDF-1.4 dummy"}))
+    text = _run(ds.fetch_and_parse("k.pdf"))
     assert text.startswith("[업로드 문서]") and "React로 대시보드를 구현했다" in text
 
 
 def test_docsource_image_goes_to_vision(monkeypatch):
     # PDF 아님(이미지) → 텍스트 없음 → Vision. provider 없이 FakeVision 주입.
-    ds = DocumentSource(FakeS3({"img": b"\x89PNG..."}), vision=FakeVision("Figma 디자인"))
-    text = _run(ds.fetch_and_parse("img"))
+    ds = DocumentSource(FakeS3({"img.png": b"\x89PNG\r\n\x1a\n..."}), vision=FakeVision("Figma 디자인"))
+    text = _run(ds.fetch_and_parse("img.png"))
     assert "Figma 디자인" in text
+
+
+def test_skip_mismatched_files_before_vision():
+    ds = DocumentSource(FakeS3({"file.pdf": b"plain", "image.jpg": b"%PDF-1.4 dummy"}),
+                        vision=FakeVision("금지"))
+    for key in ("file.pdf", "image.jpg", "archive.zip"):
+        assert _run(ds.fetch_and_parse(key)) == ""
+
+
+def test_pdf_render_rejects_page_above_pixel_limit(monkeypatch):
+    import pymupdf
+    from app.competency import document
+
+    with pymupdf.open() as doc:
+        doc.new_page(width=100, height=120)
+        data = doc.tobytes()
+    monkeypatch.setattr(document.settings, "PDF_MAX_PIXELS", 100)
+    assert document.render_pdf_page(data, 0) is None
+    monkeypatch.setattr(document.settings, "PDF_MAX_PIXELS", 12_000_000)
+    assert document.render_pdf_page(data, 0).startswith(b"\x89PNG")
 
 
 def test_parse_and_render_run_off_event_loop_on_one_thread():

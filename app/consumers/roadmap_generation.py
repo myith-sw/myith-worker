@@ -26,6 +26,7 @@ from app.competency.github import parse_repo
 from app.config.settings import settings
 from app.llm.provider import LLMProvider
 from app.messaging.envelope import build_envelope
+from app.storage.uploads import is_reader_document
 from app.pipeline.guidance import personalize_guidance, select_guidance
 
 logger = logging.getLogger("myith.consumer.roadmap")
@@ -106,7 +107,7 @@ async def _collect_sources(
                 seen.add(identity)
                 sources["github", url.strip()] = github_client.fetch_repo_evidence
         file_key = exp.get("fileKey")
-        if doc_source is not None and isinstance(file_key, str) and file_key.strip():
+        if doc_source is not None and is_reader_document(file_key, payload.get("userId")):
             sources["document", file_key] = doc_source.fetch_and_parse
     if sources:
         slots = asyncio.Semaphore(settings.EVIDENCE_CONCURRENCY)

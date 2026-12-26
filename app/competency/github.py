@@ -1,6 +1,6 @@
 """G-3 GitHub 저장소 분석 — clone하지 않는다. 공개 저장소만, 실패는 조용히 스킵.
 
-API 3종만 쓴다: languages(언어 비율) · readme(base64) · contents(최상위 → 매니페스트 1~2개).
+인증 시 공개 여부를 먼저 확인하고 languages, readme, contents(최상위 매니페스트)를 조회한다.
 결과는 라벨링된 텍스트로 만들어 **G-2와 같은 analyzer**로 흘려보낸다(별도 LLM 경로 없음).
 
 방어(C-4·C-5·SSRF):
@@ -134,6 +134,15 @@ class HttpxGitHubClient:
 
     async def _fetch(self, owner: str, repo: str) -> str | None:
         async with self._client_factory() as client:
+            if self._token:
+                # 서비스 계정이 읽을 수 있는 저장소라도 사용자에게 공개된 자료만 수집한다.
+                metadata = await self._get(client, f"/repos/{owner}/{repo}")
+                if metadata is None:
+                    return None
+                info = metadata.json()
+                if (not isinstance(info, dict) or info.get("private") is not False
+                        or info.get("visibility") != "public"):
+                    return None
             langs_resp = await self._get(client, f"/repos/{owner}/{repo}/languages")
             if langs_resp is None:
                 return None  # 저장소 없음/비공개 → 전체 스킵
@@ -158,6 +167,7 @@ class HttpxGitHubClient:
         picked = [
             e for e in entries
             if isinstance(e, dict) and e.get("type") == "file" and e.get("name") in _MANIFESTS
+            and e.get("path") == e.get("name")
         ][: settings.GITHUB_MANIFEST_MAX]
         out: list[str] = []
         for entry in picked:

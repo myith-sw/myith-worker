@@ -111,6 +111,31 @@ def test_fetch_success_includes_langs_readme_manifest():
     assert "package.json" in text and "react" in text
 
 
+@pytest.mark.parametrize("metadata", [
+    {"private": True, "visibility": "private"}, {"private": False, "visibility": "internal"}, {},
+])
+def test_service_token_does_not_expand_public_scope(metadata):
+    calls = []
+
+    def handler(request):
+        calls.append(request.url.path)
+        return httpx.Response(200, json=metadata)
+
+    client = HttpxGitHubClient(token="test", client_factory=_factory(handler), breaker=_fresh_breaker())
+    assert _run(client.fetch_repo_evidence("https://github.com/o/r")) is None
+    assert calls == ["/repos/o/r"]
+
+
+def test_service_token_reads_confirmed_public_repository():
+    def handler(request):
+        if request.url.path == "/repos/o/r":
+            return httpx.Response(200, json={"private": False, "visibility": "public"})
+        return _ok_handler(request)
+
+    client = HttpxGitHubClient(token="test", client_factory=_factory(handler), breaker=_fresh_breaker())
+    assert "Python 80%" in _run(client.fetch_repo_evidence("https://github.com/o/r"))
+
+
 def test_fetch_404_languages_returns_none():
     def h(request):
         return httpx.Response(404)

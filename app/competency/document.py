@@ -159,12 +159,16 @@ def pdf_page_texts(data: bytes) -> list[str]:
 
 def render_pdf_page(data: bytes, i: int) -> bytes | None:
     """PyMuPDF로 i번째 페이지를 PNG로 렌더. 필요할 때만 호출된다."""
-    import fitz  # PyMuPDF
+    import pymupdf
 
-    with fitz.open(stream=data, filetype="pdf") as doc:
+    with pymupdf.open(stream=data, filetype="pdf") as doc:
         if i >= doc.page_count:
             return None
-        pix = doc.load_page(i).get_pixmap(dpi=settings.PDF_RENDER_DPI)
+        page = doc.load_page(i)
+        scale = settings.PDF_RENDER_DPI / 72
+        if (int(page.rect.width * scale) + 1) * (int(page.rect.height * scale) + 1) > settings.PDF_MAX_PIXELS:
+            return None
+        pix = page.get_pixmap(dpi=settings.PDF_RENDER_DPI)
         return pix.tobytes("png")
 
 
@@ -173,8 +177,8 @@ def image_as_single_page(data: bytes):
     return [""], (lambda _data, _i: data)
 
 
-def _is_pdf(data: bytes, file_key: str) -> bool:
-    return data[:5] == b"%PDF-" or file_key.lower().endswith(".pdf")
+_SIGNATURES = {"pdf": b"%PDF-", "png": b"\x89PNG\r\n\x1a\n",
+               "jpg": b"\xff\xd8\xff", "jpeg": b"\xff\xd8\xff"}
 
 
 class S3Fetcher(Protocol):
@@ -203,11 +207,14 @@ class DocumentSource:
     async def fetch_and_parse(self, file_key: str) -> str:
         if not isinstance(file_key, str) or not file_key:
             return ""
+        extension = file_key.rpartition(".")[2].lower()
+        if extension not in _SIGNATURES:
+            return ""
         max_bytes = settings.PDF_MAX_FILE_MB * 1024 * 1024
         data = await self._s3.fetch(file_key, max_bytes)
-        if not data:
+        if not data or len(data) > max_bytes or not data.startswith(_SIGNATURES[extension]):
             return ""
-        if _is_pdf(data, file_key):
+        if extension == "pdf":
             parser = DocumentParser(
                 extract_page_texts=pdf_page_texts,
                 render_page=render_pdf_page,

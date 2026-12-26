@@ -15,12 +15,13 @@ class FakeSources:
 
     async def fetch_and_parse(self, key):
         await asyncio.sleep(0.04)
-        return key
+        return key.rsplit("/", 1)[1].removesuffix(".pdf")
 
 
 async def measure():
-    payload = {"experiences": [
-        {"repoUrl": f"https://github.com/example/repo{i}", "fileKey": f"file{i}"} for i in range(3)
+    payload = {"userId": 7, "experiences": [
+        {"repoUrl": f"https://github.com/example/repo{i}",
+         "fileKey": f"uploads/7/01234567-89ab-4def-8123-0123456789ab/file{i}.pdf"} for i in range(3)
     ]}
     expected = [f"{kind}{i}" for i in range(3) for kind in ("repo", "file")]
     sources = FakeSources()
