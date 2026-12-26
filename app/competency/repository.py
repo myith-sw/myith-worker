@@ -12,9 +12,9 @@ from __future__ import annotations
 import logging
 
 from sqlalchemy import select
-from sqlalchemy.dialects.postgresql import insert
 
 from app.persistence.models import JobProfile, UserCompetency, UserQuestGuidance
+from app.persistence.upsert import upserts
 
 logger = logging.getLogger("myith.competency.repo")
 
@@ -66,21 +66,13 @@ class CompetencyRepository:
             return
         if not rows:
             return
+        values = (
+            dict(roadmap_id=roadmap_id, skill_code=row["skillCode"],
+                 guidance=row["guidance"], tier=row["tier"])
+            for row in rows
+        )
         async with self._sf() as session:
-            for r in rows:
-                stmt = (
-                    insert(UserQuestGuidance)
-                    .values(
-                        roadmap_id=roadmap_id,
-                        skill_code=r["skillCode"],
-                        guidance=r["guidance"],
-                        tier=r["tier"],
-                    )
-                    .on_conflict_do_update(
-                        index_elements=["roadmap_id", "skill_code"],
-                        set_={"guidance": r["guidance"], "tier": r["tier"]},
-                    )
-                )
+            for stmt in upserts(UserQuestGuidance, values):
                 await session.execute(stmt)
             await session.commit()
 
@@ -110,25 +102,12 @@ class CompetencyRepository:
             return
         if not competencies:
             return
+        values = (
+            dict(roadmap_id=roadmap_id, skill_code=row["skillCode"],
+                 mastery=row["mastery"], confidence=row["confidence"], evidence=row["evidence"])
+            for row in competencies
+        )
         async with self._sf() as session:
-            for c in competencies:
-                stmt = (
-                    insert(UserCompetency)
-                    .values(
-                        roadmap_id=roadmap_id,
-                        skill_code=c["skillCode"],
-                        mastery=c["mastery"],
-                        evidence=c["evidence"],
-                        confidence=c["confidence"],
-                    )
-                    .on_conflict_do_update(
-                        index_elements=["roadmap_id", "skill_code"],
-                        set_={
-                            "mastery": c["mastery"],
-                            "evidence": c["evidence"],
-                            "confidence": c["confidence"],
-                        },
-                    )
-                )
+            for stmt in upserts(UserCompetency, values):
                 await session.execute(stmt)
             await session.commit()

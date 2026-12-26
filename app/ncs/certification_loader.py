@@ -9,7 +9,6 @@ ncs_unit이 먼저 적재돼 있어야 한다(FK). standard_loader를 먼저 돌
 import logging
 from dataclasses import asdict
 
-from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
 from app.config.settings import settings
@@ -18,6 +17,7 @@ from app.ncs.records import NcsCertRecord
 from app.ncs.source import NcsSource, get_ncs_source
 from app.persistence.database import session_scope
 from app.persistence.models import NcsCertification
+from app.persistence.upsert import upserts
 from app.seed.overrides import load_cert_hidden
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -62,13 +62,7 @@ def load_certifications(session: Session, source: NcsSource) -> int:
     records = transform_certifications(records, settings.CERT_ASSESSMENT_LABEL)
     # 검수(review_apply)에서 HIDE 처리한 (능력단위, cert_code)는 노출 제외.
     records = apply_hidden(records, load_cert_hidden())
-    for r in records:
-        values = asdict(r)
-        stmt = insert(NcsCertification).values(**values)
-        stmt = stmt.on_conflict_do_update(
-            index_elements=["ncs_unit_code", "cert_code"],
-            set_={"cert_name": values["cert_name"], "unit_type": values["unit_type"]},
-        )
+    for stmt in upserts(NcsCertification, (asdict(r) for r in records)):
         session.execute(stmt)
     return len(records)
 

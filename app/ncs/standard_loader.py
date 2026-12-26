@@ -9,12 +9,12 @@
 import logging
 from dataclasses import asdict
 
-from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
 from app.ncs.source import NcsSource, get_ncs_source
 from app.persistence.database import session_scope
 from app.persistence.models import NcsUnit
+from app.persistence.upsert import upserts
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 logger = logging.getLogger("myith.ncs.standard")
@@ -22,13 +22,7 @@ logger = logging.getLogger("myith.ncs.standard")
 
 def load_units(session: Session, source: NcsSource) -> int:
     records = source.fetch_units()
-    for r in records:
-        values = asdict(r)
-        stmt = insert(NcsUnit).values(**values)
-        stmt = stmt.on_conflict_do_update(
-            index_elements=["code"],
-            set_={k: v for k, v in values.items() if k != "code"},
-        )
+    for stmt in upserts(NcsUnit, (asdict(r) for r in records)):
         session.execute(stmt)
     return len(records)
 

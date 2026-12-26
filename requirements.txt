@@ -6,7 +6,7 @@ pydantic>=2.6
 pydantic-settings>=2.2
 
 # DB (SQLAlchemy 2.x + Alembic, async 드라이버 asyncpg)
-SQLAlchemy>=2.0
+SQLAlchemy[asyncio]>=2.0
 alembic>=1.13
 asyncpg>=0.29
 psycopg2-binary>=2.9

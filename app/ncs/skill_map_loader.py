@@ -13,16 +13,17 @@ import argparse
 import json
 import logging
 from collections import Counter
+from dataclasses import asdict
 from pathlib import Path
 
 from sqlalchemy import delete, tuple_
-from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
 from app.ncs.records import SkillNcsMapRecord
 from app.ncs.source import SEED_DIR
 from app.persistence.database import session_scope
 from app.persistence.models import SkillNcsMap
+from app.persistence.upsert import upserts
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 logger = logging.getLogger("myith.ncs.skill_map")
@@ -57,16 +58,7 @@ def load_skill_map(
     session: Session, records: list[SkillNcsMapRecord], prune: bool = False
 ) -> int:
     validate_primary_uniqueness(records)
-    for r in records:
-        stmt = insert(SkillNcsMap).values(
-            skill_code=r.skill_code,
-            ncs_unit_code=r.ncs_unit_code,
-            is_primary=r.is_primary,
-        )
-        stmt = stmt.on_conflict_do_update(
-            index_elements=["skill_code", "ncs_unit_code"],
-            set_={"is_primary": r.is_primary},
-        )
+    for stmt in upserts(SkillNcsMap, (asdict(r) for r in records)):
         session.execute(stmt)
     if prune:
         _prune_skill_map(session, records)
