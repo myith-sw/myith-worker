@@ -134,7 +134,9 @@ async def _collect_sources(
             if pending:
                 logger.warning("근거 수집 기한 종료 completed=%d pending=%d", len(done), len(pending))
             for task in tasks:
-                if task in done:
+                # 개별 자료가 자체 취소된 경우에도 완료한 나머지는 보존한다.
+                # 부모 취소는 위 asyncio.wait에서 발생하므로 finally 정리 후 전파된다.
+                if task in done and not task.cancelled():
                     text = task.result()
                     if isinstance(text, str) and text.strip():
                         parts.append(text)

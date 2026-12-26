@@ -304,6 +304,22 @@ def test_timeout_keeps_fast_sources_and_cleans_up(monkeypatch, caplog):
     assert "private-file-name" not in caplog.text
 
 
+def test_cancelled_document_keeps_other_sources_and_publishes_once():
+    class CancelledDocument:
+        async def fetch_and_parse(self, key):
+            raise asyncio.CancelledError
+
+    url = "https://github.com/o/r"
+    payload = {"experiences": [{"repoUrl": url, "fileKey": "k"}], "roadmapId": 42, "userId": 7}
+    pub = FakePublisher([])
+    _run(handle_roadmap_generation(
+        payload, FakeProvider(GOOD_RESP), pub, FakeRepo(SKILLS, []),
+        github_client=FakeGitHub({url: "React로 대시보드를 구현"}), doc_source=CancelledDocument()
+    ))
+    assert len(_extracted(pub)) == 1
+    assert _extracted(pub)[0]["payload"]["competencies"] == GOOD_RESP["competencies"]
+
+
 def test_parent_cancellation_does_not_publish_or_write():
     import pytest
 
