@@ -108,6 +108,7 @@ def test_request_id_returned_verbatim_without_prefix():
     env = _run(handle_ai_enhancement(REQ, FakeProvider(GOOD), pub))
     rid = env["payload"]["requestId"]
     assert rid == REQ["requestId"]  # 그대로
+    assert env["payload"]["userId"] == REQ["userId"]
     assert not rid.startswith("aie_")  # 접두어 안 붙음
     assert env["payload"]["roadmapId"] == 1  # SSE 라우팅 필수 필드
 

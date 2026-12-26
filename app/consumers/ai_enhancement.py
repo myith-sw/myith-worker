@@ -17,6 +17,7 @@ from typing import Protocol
 from app.llm.provider import LLMProvider
 from app.llm.star_enhance import build_star_enhancement
 from app.messaging.envelope import build_envelope, now_iso
+from app.publishers.fanout import PayloadTooLarge
 
 logger = logging.getLogger("myith.consumer.ai_enhancement")
 
@@ -54,7 +55,7 @@ async def handle_ai_enhancement(
         try:
             evidence = await evidence_reader(roadmap_id, skill_code)
         except Exception as e:  # noqa: BLE001 — DB 조회 실패는 삼키고 근거 없이 진행
-            logger.warning("evidence 조회 실패 → 근거 없이 진행 (requestId=%s): %s", request_id, e)
+            logger.warning("근거 조회 실패 error=%s", type(e).__name__)
             evidence = None
 
     status = "COMPLETED"
@@ -67,11 +68,12 @@ async def handle_ai_enhancement(
     except Exception as e:  # noqa: BLE001 — 어떤 실패든 FAILED로 발행(무한 폴링 방지)
         status = "FAILED"
         error_code = "AI_PROVIDER_ERROR"
-        logger.warning("AI 보완 실패 → FAILED 발행 (requestId=%s): %s", request_id, e)
+        logger.warning("AI 보완 실패 → FAILED 발행 error=%s", type(e).__name__)
 
     out_payload = {
         "requestId": request_id,  # ★ 접두어 금지, 그대로
         "roadmapId": roadmap_id,
+        "userId": payload.get("userId"),
         "questId": quest_id,
         "status": status,
         "enhancedStar": result.get("enhancedStar") if status == "COMPLETED" else None,
@@ -86,6 +88,13 @@ async def handle_ai_enhancement(
         target_id=str(request_id),  # 재발행 시 동일 eventId (W2 C-3)
         trace_id=trace_id,
     )
-    await publisher.publish(envelope)
+    try:
+        await publisher.publish(envelope)
+    except PayloadTooLarge:
+        # 전송 전 거절된 경우에만 같은 식별자로 작은 종료 통지를 보낸다.
+        status = "FAILED"
+        out_payload.update(status=status, enhancedStar=None, feedback=[], resumeDraft="",
+                           errorCode="AI_RESULT_TOO_LARGE")
+        await publisher.publish(envelope)
     logger.info("AiEnhancementCompleted 발행: requestId=%s status=%s", request_id, status)
     return envelope

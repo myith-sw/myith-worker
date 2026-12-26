@@ -74,10 +74,12 @@ class Settings(BaseSettings):
     # ── 리소스 상한 (O-6, 2GB를 RabbitMQ와 나눠 씀) ─────────
     PROCESS_POOL_WORKERS: int = 2
     RABBITMQ_PREFETCH: int = 3
-    PDF_MAX_PAGES: int = 30
-    PDF_MAX_FILE_MB: int = 10
+    MESSAGE_MAX_BYTES: int = Field(default=1024 * 1024, ge=1024, le=8 * 1024 * 1024)
+    PDF_MAX_PAGES: int = Field(default=30, ge=1, le=100)
+    PDF_MAX_FILE_MB: int = Field(default=10, ge=1, le=10)
+    PDF_MAX_PIXELS: int = Field(default=12_000_000, ge=1, le=20_000_000)
     PDF_RENDER_DPI: int = 150  # Vision/OCR용 페이지 렌더 해상도 (G-4, C-6)
-    MAX_EXPERIENCES: int = 3  # Core policy.roadmap.max-experiences. 파일 다수 시 Vision 비용 상한
+    MAX_EXPERIENCES: int = Field(default=3, ge=1, le=10)
     HTTP_MAX_CONCURRENCY: int = 10
     # 로드맵 한 건의 외부 근거 수집 한도. 문서는 메모리 사용량 때문에 항상 하나씩 읽는다.
     EVIDENCE_CONCURRENCY: int = Field(default=2, ge=1, le=6)

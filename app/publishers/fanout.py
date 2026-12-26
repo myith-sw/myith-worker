@@ -1,6 +1,6 @@
 """Worker→Core fanout 발행 (D-3). 내부 봉투를 **와이어 형식**으로 매핑한다.
 
-🔴 와이어 형식은 CLAUDE.md D-1 문서와 다르다 (Core RabbitConfig/WorkerEventConsumer 실측):
+Core RabbitConfig와 WorkerEventConsumer가 수신하는 형식
    - eventId·eventType·traceId 는 **AMQP 헤더**로 보낸다. body가 아니다.
    - body 는 **payload 자체** — 봉투로 감싸지 않는다(`{"payload": ...}` 금지).
    - version·occurredAt 은 와이어에 없다(내부 봉투에만 있고 발신하지 않는다).
@@ -18,6 +18,11 @@ import logging
 import aio_pika
 
 logger = logging.getLogger("myith.publisher.fanout")
+CORE_MAX_BYTES = 1024 * 1024
+
+
+class PayloadTooLarge(ValueError):
+    """발행 전에 Core의 UTF-8 본문 상한을 초과했다."""
 
 
 class AioPikaFanoutPublisher:
@@ -33,8 +38,11 @@ class AioPikaFanoutPublisher:
             "eventType": str(envelope["eventType"]),  # ★ 없으면 Core가 버린다
             "traceId": envelope.get("traceId") or "",
         }
+        body = json.dumps(payload, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode("utf-8")
+        if len(body) > CORE_MAX_BYTES:
+            raise PayloadTooLarge("Core 수신 한도 초과")
         message = aio_pika.Message(
-            body=json.dumps(payload, ensure_ascii=False).encode("utf-8"),  # payload만
+            body=body,
             content_type="application/json",
             headers=headers,
             delivery_mode=aio_pika.DeliveryMode.PERSISTENT,
