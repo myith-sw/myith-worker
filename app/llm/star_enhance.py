@@ -166,17 +166,20 @@ async def build_star_enhancement(
                 orig_all += " " + evidence
             enh_all = " ".join(enhanced[f] for f in _FIELDS)
             mode = settings.STAR_FABRICATION_CHECK
+            if has_fabrication(orig_all, resume, mode):
+                logger.warning("이력서 요약 보류 — 근거 범위를 벗어난 표현")
+                resume = ""
             if has_fabrication(orig_all, enh_all, mode):
                 extra = _fact_tokens(enh_all, mode) - _fact_tokens(orig_all, mode)
                 logger.warning(
-                    "STAR 보완 폐기 — 원문에 없는 토큰 %s (mode=%s) → enhancedStar=null",
-                    sorted(extra)[:10],
+                    "STAR 보완 폐기 — 원문에 없는 토큰 %d개 (mode=%s) → enhancedStar=null",
+                    len(extra),
                     mode,
                 )
                 return {"enhancedStar": None, "feedback": feedback, "resumeDraft": resume}
             return {"enhancedStar": enhanced, "feedback": feedback, "resumeDraft": resume}
         except Exception as e:  # noqa: BLE001 — 스키마 이탈·파싱·LLM 실패 모두 재시도 대상
             last_err = e
-            logger.warning("STAR 보완 시도 %d 실패: %s", attempt + 1, e)
+            logger.warning("STAR 보완 시도 %d 실패: %s", attempt + 1, type(e).__name__)
     assert last_err is not None
     raise last_err

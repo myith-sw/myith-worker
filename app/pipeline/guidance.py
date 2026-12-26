@@ -142,7 +142,7 @@ async def personalize_guidance(
             if isinstance(r, dict) and r.get("skillCode") and str(r.get("guidance") or "").strip()
         }
     except Exception as e:  # noqa: BLE001 — 스키마 이탈·타임아웃·브레이커 등. 층1 폴백.
-        logger.warning("층2 문구 개인화 실패 → 층1 폴백(C-3): %s", e)
+        logger.warning("층2 문구 개인화 실패 → 층1 폴백(C-3): %s", type(e).__name__)
         return fallback
 
     return [

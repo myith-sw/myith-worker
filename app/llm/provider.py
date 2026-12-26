@@ -225,7 +225,7 @@ def _build_client() -> Any | None:
 
         return AsyncAnthropic(api_key=settings.LLM_API_KEY)
     except Exception as e:  # noqa: BLE001 — 미설치·인증 등 어떤 실패든 LLM 비활성
-        logger.warning("LLM 클라이언트 생성 실패 → 규칙 폴백 (C-3): %s", e)
+        logger.warning("LLM 클라이언트 생성 실패 → 규칙 폴백 (C-3): %s", type(e).__name__)
         return None
 
 

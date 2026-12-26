@@ -87,14 +87,14 @@ class FallbackNcsSource:
         try:
             return self._primary.fetch_units()
         except Exception as e:  # noqa: BLE001 — 어떤 실패든 시드로 폴백
-            logger.warning("NCS API fetch_units 실패 → 시드 폴백: %s", e)
+            logger.warning("NCS API fetch_units 실패 → 시드 폴백: %s", type(e).__name__)
             return self._fallback.fetch_units()
 
     def fetch_certifications(self) -> list[NcsCertRecord]:
         try:
             return self._primary.fetch_certifications()
         except Exception as e:  # noqa: BLE001
-            logger.warning("NCS API fetch_certifications 실패 → 시드 폴백: %s", e)
+            logger.warning("NCS API fetch_certifications 실패 → 시드 폴백: %s", type(e).__name__)
             return self._fallback.fetch_certifications()
 
 
