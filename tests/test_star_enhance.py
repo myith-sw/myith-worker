@@ -87,6 +87,14 @@ def test_fabrication_nulls_enhanced_star_but_keeps_feedback():
 # ── 가드 3: 빈 항목 유지 ──────────────────────────────────────────────────
 
 
+def test_unverified_numbers_stay_out_of_resume_and_logs(caplog):
+    star = dict(situation="업무", task="", action="검토", result="정리")
+    response = dict(enhancedStar=dict(star, result="913285건"), resumeDraft="428513건", feedback=[])
+    out = _run(build_star_enhancement(star, "", FakeProvider(response), retries=0))
+    assert out["enhancedStar"] is None and not out["resumeDraft"]
+    assert "913285" not in caplog.text and "428513" not in caplog.text
+
+
 def test_empty_field_stays_empty_even_if_llm_fills_it():
     star = {"situation": "학교 동아리 활동", "task": "발표 준비", "action": "자료를 정리해 발표했다", "result": ""}
     resp = {

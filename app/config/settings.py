@@ -9,7 +9,7 @@
 
 from functools import lru_cache
 
-from pydantic import field_validator
+from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # 모델명 기본값 (I-4, 확정 W2 D-2·D-15). compose가 LLM_MODEL을 빈 문자열로 주입할 수
@@ -36,6 +36,9 @@ class Settings(BaseSettings):
     DATABASE_URL: str | None = None
     REDIS_HOST: str | None = None
     REDIS_PORT: int = 6379
+    # 재처리 전용. 둘 다 설정했을 때만 결과를 짧게 보관한다.
+    STAR_REPLAY_REDIS_URL: SecretStr | None = None
+    STAR_REPLAY_KEY: SecretStr | None = None
     RABBITMQ_HOST: str = "rabbitmq"  # compose 서비스명. localhost 아님 (D-7)
     RABBITMQ_PORT: int = 5672
     RABBITMQ_USER: str | None = None
@@ -74,11 +77,16 @@ class Settings(BaseSettings):
     # ── 리소스 상한 (O-6, 2GB를 RabbitMQ와 나눠 씀) ─────────
     PROCESS_POOL_WORKERS: int = 2
     RABBITMQ_PREFETCH: int = 3
-    PDF_MAX_PAGES: int = 30
-    PDF_MAX_FILE_MB: int = 10
+    MESSAGE_MAX_BYTES: int = Field(default=1024 * 1024, ge=1024, le=8 * 1024 * 1024)
+    PDF_MAX_PAGES: int = Field(default=30, ge=1, le=100)
+    PDF_MAX_FILE_MB: int = Field(default=10, ge=1, le=10)
+    PDF_MAX_PIXELS: int = Field(default=12_000_000, ge=1, le=20_000_000)
     PDF_RENDER_DPI: int = 150  # Vision/OCR용 페이지 렌더 해상도 (G-4, C-6)
-    MAX_EXPERIENCES: int = 3  # Core policy.roadmap.max-experiences. 파일 다수 시 Vision 비용 상한
+    MAX_EXPERIENCES: int = Field(default=3, ge=1, le=10)
     HTTP_MAX_CONCURRENCY: int = 10
+    # 로드맵 한 건의 외부 근거 수집 한도. 문서는 메모리 사용량 때문에 항상 하나씩 읽는다.
+    EVIDENCE_CONCURRENCY: int = Field(default=2, ge=1, le=6)
+    EVIDENCE_TIMEOUT_SECONDS: float = Field(default=45.0, gt=0, allow_inf_nan=False)
 
     # ── 정책값: 난이도 공식 가중치 (F-5, 임의로 바꾸지 않음) ──
     SCORING_WEIGHT_S: float = 0.45

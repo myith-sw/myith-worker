@@ -17,8 +17,4 @@ logger = logging.getLogger("myith.consumer.profile_build")
 
 async def handle_profile_build(payload: dict) -> None:
     """소비·ACK만. 예외를 던지지 않는다(던지면 DLQ로 가 재적체)."""
-    logger.info(
-        "JobProfileBuildRequested 수신 — 빌드 미수행(ACK+로그, 시드 사용): jobCode=%s reason=%s",
-        payload.get("jobCode"),
-        payload.get("reason"),
-    )
+    logger.info("JobProfileBuildRequested 수신 — 빌드 미수행(시드 사용)")

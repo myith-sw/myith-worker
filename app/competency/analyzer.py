@@ -20,6 +20,7 @@ from pathlib import Path
 
 from app.config.settings import settings
 from app.llm.provider import LLMProvider
+from app.resilience.breaker import CircuitOpenError
 
 logger = logging.getLogger("myith.competency")
 
@@ -65,21 +66,28 @@ def build_prompt(content: str, skills: list[dict]) -> tuple[str, str]:
     return _INSTRUCTIONS, "\n".join(lines)
 
 
-def _clean_one(item: dict, allowed: set[str], source_norm: str, conf_min: float, ev_max: int):
+def _clean_one(item: dict, allowed: set[str], sources: list[str], conf_min: float, ev_max: int):
     """한 판정에 가드 1~3 + 범위 검증. 반환 (4필드 dict | None, 사유).
 
     사유 ∈ {accepted, out_of_set, no_evidence, low_confidence, schema} — 트레이스 카운트용.
     """
-    code = item.get("skillCode")
+    if not isinstance(item, dict) or not isinstance(item.get("skillCode"), str):
+        return None, "schema"
+    code = item["skillCode"]
     if code not in allowed:  # 가드 1: 닫힌 후보 집합
         return None, "out_of_set"
-    evidence = str(item.get("evidence") or "").strip()
-    if not evidence or _normalize_ws(evidence) not in source_norm:  # 가드 2: 근거 강제(원문 실재)
+    if not isinstance(item.get("evidence"), str):
+        return None, "schema"
+    evidence = item["evidence"].strip()
+    quote = _normalize_ws(evidence)
+    if not quote or not any(quote in source for source in sources):
         return None, "no_evidence"
+    if any(type(item.get(field)) not in (int, float) for field in ("mastery", "confidence")):
+        return None, "schema"
     try:
         mastery = float(item.get("mastery"))
         confidence = float(item.get("confidence"))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None, "schema"
     if confidence < conf_min:  # 가드 3: 신뢰도 임계
         return None, "low_confidence"
@@ -94,13 +102,14 @@ def _clean_one(item: dict, allowed: set[str], source_norm: str, conf_min: float,
 
 
 def apply_guards(
-    raw_items: list[dict], allowed: set[str], source: str, *, conf_min: float, ev_max: int
+    raw_items: list[dict], allowed: set[str], source: str | list[str], *, conf_min: float, ev_max: int
 ) -> tuple[list[dict], dict]:
     """가드 1~3 적용 + skillCode 중복 제거. 반환 (통과 목록, 트레이스 카운터).
 
     트레이스는 "LLM이 몇 개 냈고 가드가 몇 개를 왜 버렸는지"의 구조화 근거다(발표·관측용).
     """
-    source_norm = _normalize_ws(source)
+    # 서로 다른 파일의 마지막 문장과 첫 문장을 이어 붙인 인용은 허용하지 않는다.
+    sources = [_normalize_ws(text) for text in ([source] if isinstance(source, str) else source)]
     out: list[dict] = []
     seen: set[str] = set()
     trace = {
@@ -115,7 +124,7 @@ def apply_guards(
         "accepted": 0,
     }
     for item in raw_items:
-        cleaned, reason = _clean_one(item, allowed, source_norm, conf_min, ev_max)
+        cleaned, reason = _clean_one(item, allowed, sources, conf_min, ev_max)
         if reason != "accepted":
             trace["dropped_" + reason] += 1
             continue
@@ -129,7 +138,7 @@ def apply_guards(
 
 
 async def extract_competencies(
-    content: str,
+    content: str | list[str],
     skills: list[dict],
     provider: LLMProvider | None,
     *,
@@ -141,11 +150,12 @@ async def extract_competencies(
     """
     retries = settings.LLM_SCHEMA_RETRIES if retries is None else retries
     allowed = {s["skillCode"] for s in skills}
-    if provider is None or not content.strip() or not allowed:
+    sources = [content] if isinstance(content, str) else content
+    if provider is None or not any(s.strip() for s in sources) or not allowed:
         logger.info("역량 추출 스킵 → [] (provider·입력·스킬셋 중 하나 없음)")
         return []
 
-    system, user = build_prompt(content, skills)
+    system, user = build_prompt("\n\n".join(sources), skills)
     last_err: Exception | None = None
     for attempt in range(retries + 1):
         try:
@@ -156,19 +166,24 @@ async def extract_competencies(
                 model=settings.llm_model,  # ② 역량 추출 = claude-sonnet-5
                 max_tokens=settings.COMPETENCY_MAX_TOKENS,
             )
-            items = raw.get("competencies") or []
+            items = raw.get("competencies")
+            if not isinstance(items, list):
+                raise ValueError("competencies 형식 오류")
             accepted, trace = apply_guards(
                 items,
                 allowed,
-                content,
+                sources,
                 conf_min=settings.COMPETENCY_CONFIDENCE_MIN,
                 ev_max=settings.EVIDENCE_MAX_LEN,
             )
             # 구조화 트레이스 — 발표에서 "LLM N개 중 M개 폐기"를 읽을 근거. 로그만(계약·DB 변경 0).
             logger.info("guard_trace %s", json.dumps(trace, ensure_ascii=False))
             return accepted
+        except CircuitOpenError:
+            logger.warning("역량 추출 회로 개방으로 자가진단 사용")
+            return []
         except Exception as e:  # noqa: BLE001 — 스키마 이탈·파싱·LLM 실패 모두 재시도 대상
             last_err = e
-            logger.warning("역량 추출 시도 %d 실패: %s", attempt + 1, e)
-    logger.warning("역량 추출 전면 실패 → 빈 결과 폴백(C-3): %s", last_err)
+            logger.warning("역량 추출 시도 %d 실패: %s", attempt + 1, type(e).__name__)
+    logger.warning("역량 추출 전면 실패 → 빈 결과 폴백(C-3): %s", type(last_err).__name__)
     return []  # 가드 5

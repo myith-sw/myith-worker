@@ -156,3 +156,12 @@ def test_extract_applies_guards_on_response():
     }
     out = _run(extract_competencies(SOURCE, SKILLS, FakeProvider(resp)))
     assert len(out) == 1 and out[0]["skillCode"] == "react"  # python은 닫힌집합 밖
+
+
+def test_no_quote_spanning_two_sources_or_malformed_item_poisoning_batch():
+    rows = [None, {"skillCode": []}, _item("react", "React", mastery=True),
+            _item("react", "React 사용"), _item("docker", "Docker 빌드")]
+    result, trace = apply_guards(rows, ALLOWED, ["React", "사용 Docker\n빌드"], conf_min=0.6, ev_max=200)
+    assert [row["skillCode"] for row in result] == ["docker"]
+    assert trace["dropped_schema"] == 3
+    assert trace["dropped_no_evidence"] == 1

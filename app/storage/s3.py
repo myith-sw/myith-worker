@@ -37,19 +37,19 @@ class S3Fetcher:
         # IncompleteRead 등)도 None으로 degrade해야 파이프라인이 죽지 않는다(C-3).
         try:
             obj = self._get_client().get_object(Bucket=self._bucket, Key=key)
-            size = obj.get("ContentLength")
-            if size is not None and size > max_bytes:
-                logger.warning("파일 상한 초과 → 스킵 (key=%s, %d>%d)", key, size, max_bytes)
-                return None
             body = obj["Body"]
             try:
+                size = obj.get("ContentLength")
+                if size is not None and size > max_bytes:
+                    logger.warning("파일 상한 초과로 수집 생략 (%d>%d)", size, max_bytes)
+                    return None
                 data = body.read(max_bytes + 1)  # 상한+1 읽어 초과 감지
             finally:
                 body.close()
         except Exception as e:  # noqa: BLE001 — 404·권한·네트워크·스트림 중단 등. 스킵(C-3).
-            logger.warning("S3 조회/읽기 실패 → 스킵 (key=%s): %s", key, e)
+            logger.warning("S3 조회/읽기 실패 error=%s", type(e).__name__)
             return None
         if len(data) > max_bytes:
-            logger.warning("파일 상한 초과(스트림) → 스킵 (key=%s)", key)
+            logger.warning("스트림 상한 초과로 수집 생략")
             return None
         return data

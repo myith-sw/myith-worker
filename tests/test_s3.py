@@ -65,3 +65,12 @@ def test_oversize_by_stream_returns_none():
 
 def test_no_bucket_returns_none():
     assert _run(S3Fetcher(bucket=None, client=_FakeClient()).fetch("k", 10)) is None
+
+
+def test_oversized_stream_closed_without_logging_key_or_sdk_message(caplog):
+    body = _Body(b"", raises=AssertionError("must not read"))
+    for client in (_FakeClient(obj={"ContentLength": 99, "Body": body}),
+                   _FakeClient(get_raises=RuntimeError("sensitive-sdk-error"))):
+        assert _run(S3Fetcher(bucket="b", client=client).fetch("private-file", 10)) is None
+    assert body.closed
+    assert "private-file" not in caplog.text and "sensitive-sdk-error" not in caplog.text

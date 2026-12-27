@@ -10,3 +10,8 @@ venv/
 .env.*
 !.env.example
 .DS_Store
+*.pem
+*.key
+*.p12
+*credentials*.json
+*service-account*.json

@@ -6,7 +6,7 @@ pydantic>=2.6
 pydantic-settings>=2.2
 
 # DB (SQLAlchemy 2.x + Alembic, async 드라이버 asyncpg)
-SQLAlchemy>=2.0
+SQLAlchemy[asyncio]>=2.0
 alembic>=1.13
 asyncpg>=0.29
 psycopg2-binary>=2.9
@@ -22,6 +22,7 @@ tenacity>=8.2
 
 # Cache
 redis>=5.0
+cryptography>=43
 
 # AWS (인스턴스 프로파일 자격증명, C-8)
 boto3>=1.34
@@ -29,7 +30,7 @@ boto3>=1.34
 # NLP / 문서 / OCR
 kiwipiepy>=0.17
 pdfplumber>=0.11
-PyMuPDF>=1.24
+PyMuPDF>=1.24.4
 google-cloud-vision>=3.7
 
 # LLM (Anthropic SDK — Vertex 우선, I-4). vertex extra는 GCP ADC 인증에 필요.

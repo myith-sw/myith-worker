@@ -6,7 +6,7 @@
 # build-essential·cmake를 안전망으로 둔다 (대개는 manylinux wheel로 해결됨).
 
 # ── builder ─────────────────────────────────────────────────
-FROM --platform=linux/amd64 python:3.11-slim AS builder
+FROM python:3.11-slim AS builder
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
         build-essential \
@@ -21,7 +21,7 @@ RUN pip install --no-cache-dir --upgrade pip \
     && pip install --no-cache-dir -r requirements.txt
 
 # ── runtime ─────────────────────────────────────────────────
-FROM --platform=linux/amd64 python:3.11-slim
+FROM python:3.11-slim
 
 # curl: O-8 헬스체크에서 사용. 빌드 도구는 넣지 않는다.
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -38,7 +38,9 @@ COPY app ./app
 COPY alembic ./alembic
 COPY alembic.ini ./
 
+RUN groupadd -g 10001 worker && useradd --create-home -u 10001 -g worker worker
+USER worker:worker
 EXPOSE 8000
 
 # --host 0.0.0.0 필수. 127.0.0.1이면 컨테이너 밖에서 접근 불가 (O-2).
-CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
+CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--no-access-log", "--no-server-header"]

@@ -34,7 +34,7 @@ def session(monkeypatch):
     SkillNcsMap.__table__.create(engine)
     # 로더의 on_conflict_do_update를 SQLite 방언으로 태운다(index_elements/set_ 시그니처 동일).
     monkeypatch.setattr("app.seed.loaders.insert", sqlite_insert)
-    monkeypatch.setattr("app.ncs.skill_map_loader.insert", sqlite_insert)
+    monkeypatch.setattr("app.persistence.upsert.insert", sqlite_insert)
     sess = sessionmaker(bind=engine, future=True)()
     try:
         yield sess

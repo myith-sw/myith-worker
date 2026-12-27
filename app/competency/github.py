@@ -1,6 +1,6 @@
 """G-3 GitHub 저장소 분석 — clone하지 않는다. 공개 저장소만, 실패는 조용히 스킵.
 
-API 3종만 쓴다: languages(언어 비율) · readme(base64) · contents(최상위 → 매니페스트 1~2개).
+인증 시 공개 여부를 먼저 확인하고 languages, readme, contents(최상위 매니페스트)를 조회한다.
 결과는 라벨링된 텍스트로 만들어 **G-2와 같은 analyzer**로 흘려보낸다(별도 LLM 경로 없음).
 
 방어(C-4·C-5·SSRF):
@@ -55,7 +55,8 @@ def parse_repo(url: str) -> tuple[str, str] | None:
         parsed = urlparse(url.strip())
     except ValueError:
         return None
-    if parsed.hostname not in ("github.com", "www.github.com"):
+    if (parsed.scheme not in {"http", "https"} or parsed.username is not None
+            or parsed.hostname not in ("github.com", "www.github.com")):
         return None  # SSRF 방어: github.com만
     m = _REPO_RE.match(parsed.path)
     if not m:
@@ -63,7 +64,8 @@ def parse_repo(url: str) -> tuple[str, str] | None:
     owner, repo = m.group(1), m.group(2)
     if repo.endswith(".git"):
         repo = repo[:-4]
-    if not owner or not repo:
+    if (not re.fullmatch(r"[a-zA-Z0-9-]+", owner)
+            or not re.fullmatch(r"[a-zA-Z0-9_.-]+", repo) or repo in {".", ".."}):
         return None
     return owner, repo
 
@@ -132,6 +134,15 @@ class HttpxGitHubClient:
 
     async def _fetch(self, owner: str, repo: str) -> str | None:
         async with self._client_factory() as client:
+            if self._token:
+                # 서비스 계정이 읽을 수 있는 저장소라도 사용자에게 공개된 자료만 수집한다.
+                metadata = await self._get(client, f"/repos/{owner}/{repo}")
+                if metadata is None:
+                    return None
+                info = metadata.json()
+                if (not isinstance(info, dict) or info.get("private") is not False
+                        or info.get("visibility") != "public"):
+                    return None
             langs_resp = await self._get(client, f"/repos/{owner}/{repo}/languages")
             if langs_resp is None:
                 return None  # 저장소 없음/비공개 → 전체 스킵
@@ -156,6 +167,7 @@ class HttpxGitHubClient:
         picked = [
             e for e in entries
             if isinstance(e, dict) and e.get("type") == "file" and e.get("name") in _MANIFESTS
+            and e.get("path") == e.get("name")
         ][: settings.GITHUB_MANIFEST_MAX]
         out: list[str] = []
         for entry in picked:
@@ -170,14 +182,14 @@ class HttpxGitHubClient:
         """공개 저장소 요약 텍스트. 실패·비공개·404·회로개방 → None(조용히 스킵)."""
         parsed = parse_repo(repo_url)
         if not parsed:
-            logger.info("repoUrl 파싱 실패/비-github → 스킵: %r", repo_url)
+            logger.info("repoUrl 형식 오류로 수집 생략")
             return None
         owner, repo = parsed
         try:
             return await self._breaker.call_async(self._fetch, owner, repo)
         except CircuitOpenError:
-            logger.warning("GitHub 서킷 개방 → 스킵: %s/%s", owner, repo)
+            logger.warning("GitHub 서킷 개방으로 수집 생략")
             return None
         except Exception as e:  # noqa: BLE001 — 타임아웃·5xx·429 등. 파이프라인을 죽이지 않는다(C-3)
-            logger.warning("GitHub 조회 실패 → 스킵 %s/%s: %s", owner, repo, e)
+            logger.warning("GitHub 조회 실패 error=%s", type(e).__name__)
             return None

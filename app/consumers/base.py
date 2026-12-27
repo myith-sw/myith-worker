@@ -4,7 +4,7 @@
 다르면 PRECONDITION_FAILED(406)로 채널이 즉사한다. 작업 큐·DLQ는 Worker가 선언·소유한다
 (Core는 작업 큐를 선언하지 않는다). Core→Worker 바인딩 라우팅 키 = eventType 문자열 그대로.
 
-🔴 수신 봉투는 CLAUDE.md D-1 문서와 다르다 (Core OutboxRelayScheduler 실측):
+수신 형식은 Core OutboxRelayScheduler에서 정한다.
    eventId·eventType·traceId 는 **AMQP 헤더**, body 는 **payload 자체**(껍데기 없음).
    `json.loads(body)["eventId"]`는 KeyError다 — 반드시 헤더에서 꺼낸다. 필수 헤더가 없으면 DLQ.
 
@@ -21,7 +21,7 @@ LLM 실패에도 FAILED를 발행하고 정상 반환한다) 선점을 **삭제*
 
 from __future__ import annotations
 
-import json
+import asyncio
 import logging
 import uuid as _uuid
 
@@ -40,40 +40,22 @@ from app.consumers.ai_enhancement import handle_ai_enhancement
 from app.consumers.profile_build import handle_profile_build
 from app.consumers.roadmap_generation import handle_roadmap_generation
 from app.llm.provider import LLMProvider
+from app.messaging.incoming import AI as _AI, PROFILE as _PROFILE, ROADMAP as _ROADMAP, parse_delivery
+from app.messaging.star_replay import StarReplay
 from app.persistence.database import get_async_sessionmaker
 from app.persistence.models import WorkerProcessedEvent
 from app.publishers.fanout import AioPikaFanoutPublisher
 
 logger = logging.getLogger("myith.consumer.base")
 
-# Core→Worker 바인딩. 라우팅 키 = eventType 문자열 그대로.
-_AI = "AiEnhancementRequested"
-_PROFILE = "JobProfileBuildRequested"
-_ROADMAP = "RoadmapGenerationRequested"  # 우선순위 2(G 교차검증)에서 선언·소비
-
-
-def _hdr(message: aio_pika.abc.AbstractIncomingMessage, key: str) -> str | None:
-    """AMQP 헤더를 문자열로. 없으면 None."""
-    headers = message.headers or {}
-    v = headers.get(key)
-    if v is None:
-        return None
-    return v.decode() if isinstance(v, bytes) else str(v)
-
-
 async def _claim_event(session_factory, event_id: str) -> bool:
     """eventId를 선점(INSERT). True=신규(처리 진행), False=중복(이미 처리).
 
-    session_factory가 None(DATABASE_URL 없음)이면 멱등을 건너뛰고 처리한다(기동 성공, O-3).
-    eventId가 UUID가 아니면(계약 위반) 멱등만 생략하고 처리한다 — 컬럼이 UUID형이라 저장 불가.
+    로컬에서는 DB 없이 실행 가능하다. UUID 형식은 수신 시점에 확인한다.
     """
     if session_factory is None:
         return True
-    try:
-        eid = _uuid.UUID(str(event_id))
-    except ValueError:
-        logger.warning("eventId가 UUID 아님 → 멱등 생략, 처리 진행: %s", event_id)
-        return True
+    eid = _uuid.UUID(event_id)
     async with session_factory() as session:
         session.add(WorkerProcessedEvent(event_id=eid))
         try:
@@ -103,20 +85,20 @@ async def _release_event(session_factory, event_id: str) -> None:
         logger.warning("선점 해제 실패(재처리 시 중복으로 스킵될 수 있음): %s", event_id)
 
 
-async def _safe_reject(message: aio_pika.abc.AbstractIncomingMessage) -> None:
-    """reject(requeue=False)로 DLQ 전송. 채널이 이미 닫혔으면 삼킨다."""
+async def _safe_reject(message: aio_pika.abc.AbstractIncomingMessage, *, requeue=False) -> None:
+    """기본은 DLQ 전송, 작업 취소 시에는 재전달을 요청한다."""
     try:
-        await message.reject(requeue=False)
+        await message.reject(requeue=requeue)
     except Exception:  # noqa: BLE001
         logger.warning("reject 실패(채널 상태 확인)")
 
 
 async def _dispatch(
-    event_type, payload, provider, publisher, repo, github_client, doc_source, trace_id
+    event_type, payload, provider, publisher, repo, github_client, doc_source, trace_id, replay=None,
 ) -> None:
     if event_type == _AI:
         await handle_ai_enhancement(
-            payload, provider, publisher, evidence_reader=repo.read_evidence, trace_id=trace_id
+            payload, provider, publisher, evidence_reader=repo.read_evidence, trace_id=trace_id, replay=replay,
         )
     elif event_type == _ROADMAP:
         await handle_roadmap_generation(
@@ -125,37 +107,52 @@ async def _dispatch(
         )
     elif event_type == _PROFILE:
         await handle_profile_build(payload)
-    else:  # 바인딩상 도달 불가. 방어적으로 로그만 남기고 ACK(정상 반환).
-        logger.warning("미지원 eventType, ACK+무시: %s", event_type)
+    else:
+        raise ValueError("unexpected event type")
 
 
 def _make_handler(
-    session_factory, provider: LLMProvider | None, publisher, repo, github_client, doc_source
+    session_factory, provider: LLMProvider | None, publisher, repo, github_client, doc_source,
+    *, expected_type: str, replay=None,
 ):
     async def on_message(message: aio_pika.abc.AbstractIncomingMessage) -> None:
         # 수동 ack/reject: 성공/중복=ACK, 헤더누락·처리실패=DLQ(reject requeue=False).
-        event_id = _hdr(message, "eventId")
-        event_type = _hdr(message, "eventType")
-        trace_id = _hdr(message, "traceId")
-        if not event_id or not event_type:  # D-1: 필수 헤더 없으면 DLQ
-            logger.warning("필수 헤더 누락(eventId/eventType) → DLQ")
+        try:
+            event_id, event_type, trace_id, payload = parse_delivery(message, expected_type)
+        except (ValueError, TypeError, RecursionError):
+            logger.warning("수신 형식 또는 경로 불일치 → DLQ")
             await _safe_reject(message)
             return
-        if not await _claim_event(session_factory, event_id):  # D-6 멱등: 선점(중복 차단)
+        try:
+            claimed = await _claim_event(session_factory, event_id)
+        except asyncio.CancelledError:
+            await _safe_reject(message, requeue=True)
+            raise
+        except Exception as exc:
+            logger.error("이벤트 선점 실패 → DLQ error=%s", type(exc).__name__)
+            await _safe_reject(message)
+            return
+        if not claimed:
             logger.info("중복 수신 → ACK+skip: eventId=%s", event_id)
             await message.ack()
             return
         try:
-            payload = json.loads(message.body)  # body = payload 자체(껍데기 없음)
             await _dispatch(
-                event_type, payload, provider, publisher, repo, github_client, doc_source, trace_id
+                event_type, payload, provider, publisher, repo, github_client, doc_source, trace_id, replay,
             )
-            await message.ack()
-        except Exception:  # noqa: BLE001 — 어떤 처리 실패든 원본 보존 위해 DLQ로
+        except asyncio.CancelledError:
+            # 종료 중 취소된 메시지가 재전달될 때 미완료 작업을 중복으로 오인하지 않는다.
+            await _release_event(session_factory, event_id)
+            await _safe_reject(message, requeue=True)
+            raise
+        except Exception as exc:
             # 보상: 선점 해제 → DLQ 재처리 시 재시도 가능(H-2 FAILED-always 보존).
-            logger.exception("메시지 처리 실패 → 선점 해제 후 DLQ")
+            logger.error("메시지 처리 실패 → 선점 해제 후 DLQ error=%s", type(exc).__name__)
             await _release_event(session_factory, event_id)
             await _safe_reject(message)
+        else:
+            # 결과 발행 후 ACK만 실패했다면 완료 기록은 유지한다. 재전달되어도 재생성하지 않는다.
+            await message.ack()
 
     return on_message
 
@@ -163,11 +160,16 @@ def _make_handler(
 class MessagingRuntime:
     """연결 수명 관리. lifespan 종료 시 close()."""
 
-    def __init__(self, connection: aio_pika.abc.AbstractRobustConnection) -> None:
+    def __init__(self, connection: aio_pika.abc.AbstractRobustConnection, replay=None) -> None:
         self._connection = connection
+        self._replay = replay
 
     async def close(self) -> None:
-        await self._connection.close()
+        try:
+            await self._connection.close()
+        finally:
+            if self._replay:
+                await self._replay.client.aclose()
 
 
 async def setup_messaging(provider: LLMProvider | None) -> MessagingRuntime:
@@ -175,13 +177,20 @@ async def setup_messaging(provider: LLMProvider | None) -> MessagingRuntime:
 
     실패는 호출부(main lifespan)가 잡아 비치명적으로 처리한다(O-3) — 여기서 삼키지 않는다.
     """
+    if settings.APP_ENV != "local" and (
+        not settings.DATABASE_URL or not settings.RABBITMQ_PASSWORD or
+        not settings.RABBITMQ_USER or settings.RABBITMQ_USER.casefold() == "guest"
+    ):
+        raise RuntimeError("메시지 처리에 필요한 DB 또는 전용 브로커 계정 설정이 없습니다.")
     connection = await aio_pika.connect_robust(
         host=settings.RABBITMQ_HOST,
         port=settings.RABBITMQ_PORT,
         login=settings.RABBITMQ_USER or "guest",
         password=settings.RABBITMQ_PASSWORD or "guest",
     )
+    replay = None
     try:
+        replay = StarReplay.configured()
         channel = await connection.channel()
         await channel.set_qos(prefetch_count=settings.RABBITMQ_PREFETCH)  # 백프레셔 (PART J)
 
@@ -208,34 +217,34 @@ async def setup_messaging(provider: LLMProvider | None) -> MessagingRuntime:
         doc_source = DocumentSource(
             S3Fetcher(), ocr=get_ocr_provider(), vision=get_vision_extractor(provider)
         )
-        handler = _make_handler(
-            session_factory, provider, publisher, repo, github_client, doc_source
-        )
+        def handler_for(event_type):
+            return _make_handler(session_factory, provider, publisher, repo, github_client, doc_source,
+                                 expected_type=event_type, replay=replay)
 
         # AI 보완 (실 핸들러) — 우선순위 1
         ai_queue = await channel.declare_queue(
             settings.RABBITMQ_QUEUE_AI_ENHANCEMENT, durable=True, arguments=dlq_args
         )
         await ai_queue.bind(core_events, routing_key=_AI)
-        await ai_queue.consume(handler)
+        await ai_queue.consume(handler_for(_AI))
 
         # 로드맵 생성 = G 교차검증 (실 핸들러) — 우선순위 2. 이 큐 바인딩이 있어야 경로가 열린다.
         roadmap_queue = await channel.declare_queue(
             settings.RABBITMQ_QUEUE_ROADMAP, durable=True, arguments=dlq_args
         )
         await roadmap_queue.bind(core_events, routing_key=_ROADMAP)
-        await roadmap_queue.consume(handler)
+        await roadmap_queue.consume(handler_for(_ROADMAP))
 
         # 프로필 빌드 (ACK+로그) — 큐 적체 방지 + 관측
         pb_queue = await channel.declare_queue(
             settings.RABBITMQ_QUEUE_PROFILE_BUILD, durable=True, arguments=dlq_args
         )
         await pb_queue.bind(core_events, routing_key=_PROFILE)
-        await pb_queue.consume(handler)
+        await pb_queue.consume(handler_for(_PROFILE))
     except Exception:
         # 선언 실패(406 등) 시 연결을 닫는다 — 안 그러면 main이 핸들을 못 받아(runtime=None)
         # RobustConnection의 백그라운드 태스크·소켓이 프로세스 내내 누수된다.
-        await connection.close()
+        await MessagingRuntime(connection, replay).close()
         raise
 
     logger.info(
@@ -246,4 +255,4 @@ async def setup_messaging(provider: LLMProvider | None) -> MessagingRuntime:
         settings.RABBITMQ_WORKER_FANOUT,
         "on" if provider is not None else "off(폴백)",
     )
-    return MessagingRuntime(connection)
+    return MessagingRuntime(connection, replay)

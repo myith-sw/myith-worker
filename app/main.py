@@ -17,6 +17,8 @@ logging.basicConfig(
     format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
 )
 logger = logging.getLogger("myith.worker")
+for name in ("httpx", "httpcore", "aio_pika", "aiormq"):
+    logging.getLogger(name).setLevel(logging.WARNING)
 
 
 @asynccontextmanager
@@ -31,12 +33,24 @@ async def lifespan(app: FastAPI):
         provider = get_llm_provider()  # None이면 핸들러가 FAILED 발행/규칙 폴백 (C-3)
         runtime = await setup_messaging(provider)
     except Exception as e:  # noqa: BLE001 — 브로커 부재·연결 실패 등. 컨슈머 없이 계속.
-        logger.warning("메시징 기동 실패 → 컨슈머 없이 계속 (/health는 200): %s", e)
+        logger.warning("메시징 기동 실패 → 컨슈머 없이 계속 (/health는 200) error=%s", type(e).__name__)
     yield
     if runtime is not None:
         await runtime.close()
     logger.info("worker shutting down")
 
 
-app = FastAPI(title=settings.APP_NAME, lifespan=lifespan)
+app = FastAPI(title=settings.APP_NAME, lifespan=lifespan,
+              openapi_url=None, docs_url=None, redoc_url=None)
+
+
+@app.middleware("http")
+async def response_headers(request, call_next):
+    response = await call_next(request)
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    return response
+
+
 app.include_router(health_router)
