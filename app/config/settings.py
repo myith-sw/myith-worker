@@ -9,7 +9,7 @@
 
 from functools import lru_cache
 
-from pydantic import Field, field_validator
+from pydantic import Field, SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 # 모델명 기본값 (I-4, 확정 W2 D-2·D-15). compose가 LLM_MODEL을 빈 문자열로 주입할 수
@@ -36,6 +36,9 @@ class Settings(BaseSettings):
     DATABASE_URL: str | None = None
     REDIS_HOST: str | None = None
     REDIS_PORT: int = 6379
+    # 재처리 전용. 둘 다 설정했을 때만 결과를 짧게 보관한다.
+    STAR_REPLAY_REDIS_URL: SecretStr | None = None
+    STAR_REPLAY_KEY: SecretStr | None = None
     RABBITMQ_HOST: str = "rabbitmq"  # compose 서비스명. localhost 아님 (D-7)
     RABBITMQ_PORT: int = 5672
     RABBITMQ_USER: str | None = None

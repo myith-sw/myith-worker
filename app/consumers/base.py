@@ -41,6 +41,7 @@ from app.consumers.profile_build import handle_profile_build
 from app.consumers.roadmap_generation import handle_roadmap_generation
 from app.llm.provider import LLMProvider
 from app.messaging.incoming import AI as _AI, PROFILE as _PROFILE, ROADMAP as _ROADMAP, parse_delivery
+from app.messaging.star_replay import StarReplay
 from app.persistence.database import get_async_sessionmaker
 from app.persistence.models import WorkerProcessedEvent
 from app.publishers.fanout import AioPikaFanoutPublisher
@@ -93,11 +94,11 @@ async def _safe_reject(message: aio_pika.abc.AbstractIncomingMessage, *, requeue
 
 
 async def _dispatch(
-    event_type, payload, provider, publisher, repo, github_client, doc_source, trace_id
+    event_type, payload, provider, publisher, repo, github_client, doc_source, trace_id, replay=None,
 ) -> None:
     if event_type == _AI:
         await handle_ai_enhancement(
-            payload, provider, publisher, evidence_reader=repo.read_evidence, trace_id=trace_id
+            payload, provider, publisher, evidence_reader=repo.read_evidence, trace_id=trace_id, replay=replay,
         )
     elif event_type == _ROADMAP:
         await handle_roadmap_generation(
@@ -112,7 +113,7 @@ async def _dispatch(
 
 def _make_handler(
     session_factory, provider: LLMProvider | None, publisher, repo, github_client, doc_source,
-    *, expected_type: str,
+    *, expected_type: str, replay=None,
 ):
     async def on_message(message: aio_pika.abc.AbstractIncomingMessage) -> None:
         # 수동 ack/reject: 성공/중복=ACK, 헤더누락·처리실패=DLQ(reject requeue=False).
@@ -137,7 +138,7 @@ def _make_handler(
             return
         try:
             await _dispatch(
-                event_type, payload, provider, publisher, repo, github_client, doc_source, trace_id
+                event_type, payload, provider, publisher, repo, github_client, doc_source, trace_id, replay,
             )
         except asyncio.CancelledError:
             # 종료 중 취소된 메시지가 재전달될 때 미완료 작업을 중복으로 오인하지 않는다.
@@ -159,11 +160,16 @@ def _make_handler(
 class MessagingRuntime:
     """연결 수명 관리. lifespan 종료 시 close()."""
 
-    def __init__(self, connection: aio_pika.abc.AbstractRobustConnection) -> None:
+    def __init__(self, connection: aio_pika.abc.AbstractRobustConnection, replay=None) -> None:
         self._connection = connection
+        self._replay = replay
 
     async def close(self) -> None:
-        await self._connection.close()
+        try:
+            await self._connection.close()
+        finally:
+            if self._replay:
+                await self._replay.client.aclose()
 
 
 async def setup_messaging(provider: LLMProvider | None) -> MessagingRuntime:
@@ -182,7 +188,9 @@ async def setup_messaging(provider: LLMProvider | None) -> MessagingRuntime:
         login=settings.RABBITMQ_USER or "guest",
         password=settings.RABBITMQ_PASSWORD or "guest",
     )
+    replay = None
     try:
+        replay = StarReplay.configured()
         channel = await connection.channel()
         await channel.set_qos(prefetch_count=settings.RABBITMQ_PREFETCH)  # 백프레셔 (PART J)
 
@@ -211,7 +219,7 @@ async def setup_messaging(provider: LLMProvider | None) -> MessagingRuntime:
         )
         def handler_for(event_type):
             return _make_handler(session_factory, provider, publisher, repo, github_client, doc_source,
-                                 expected_type=event_type)
+                                 expected_type=event_type, replay=replay)
 
         # AI 보완 (실 핸들러) — 우선순위 1
         ai_queue = await channel.declare_queue(
@@ -236,7 +244,7 @@ async def setup_messaging(provider: LLMProvider | None) -> MessagingRuntime:
     except Exception:
         # 선언 실패(406 등) 시 연결을 닫는다 — 안 그러면 main이 핸들을 못 받아(runtime=None)
         # RobustConnection의 백그라운드 태스크·소켓이 프로세스 내내 누수된다.
-        await connection.close()
+        await MessagingRuntime(connection, replay).close()
         raise
 
     logger.info(
@@ -247,4 +255,4 @@ async def setup_messaging(provider: LLMProvider | None) -> MessagingRuntime:
         settings.RABBITMQ_WORKER_FANOUT,
         "on" if provider is not None else "off(폴백)",
     )
-    return MessagingRuntime(connection)
+    return MessagingRuntime(connection, replay)

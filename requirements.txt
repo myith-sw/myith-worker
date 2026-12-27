@@ -22,6 +22,7 @@ tenacity>=8.2
 
 # Cache
 redis>=5.0
+cryptography>=43
 
 # AWS (인스턴스 프로파일 자격증명, C-8)
 boto3>=1.34
