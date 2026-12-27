@@ -18,7 +18,8 @@ async def verify(port, core=None):
     # Ignore personal .env values. This process neither reads a DB nor contacts an API.
     with patch.multiple(base.settings, APP_ENV="local", RABBITMQ_HOST="127.0.0.1",
                         RABBITMQ_PORT=port, RABBITMQ_USER=None, RABBITMQ_PASSWORD=None,
-                        DATABASE_URL=None, GOOGLE_APPLICATION_CREDENTIALS=None,
+                        DATABASE_URL=None, STAR_REPLAY_KEY=None, STAR_REPLAY_REDIS_URL=None,
+                        GOOGLE_APPLICATION_CREDENTIALS=None,
                         GITHUB_TOKEN=None, S3_BUCKET=None), patch.object(
                             base, "get_async_sessionmaker", return_value=None):
         runtime = await base.setup_messaging(None)
@@ -82,6 +83,7 @@ def main():
         parser.error("myith-core의 gradlew가 있는 폴더를 지정하세요.")
     container = subprocess.check_output([
         "docker", "run", "--pull=never", "--rm", "--detach", "-p", "127.0.0.1::5672",
+        "--hostname", "myith-delivery", "-e", "RABBITMQ_SERVER_ADDITIONAL_ERL_ARGS=+S 2:2",
         "rabbitmq:3-management-alpine",
     ], text=True).strip()
     try:
@@ -99,8 +101,10 @@ def main():
             raise RuntimeError("loopback required")
         asyncio.run(asyncio.wait_for(verify(int(address.split(":")[1]), args.core), 165))
     finally:
-        subprocess.run(["docker", "stop", "--time", "5", container], check=True,
-                       stdout=subprocess.DEVNULL)
+        # 브로커가 기동 중 이미 종료되었다면 최초 오류를 보존한다.
+        if subprocess.run(["docker", "inspect", container], capture_output=True).returncode == 0:
+            subprocess.run(["docker", "stop", "--time", "5", container], check=True,
+                           stdout=subprocess.DEVNULL)
 
 
 if __name__ == "__main__":
